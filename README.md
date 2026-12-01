@@ -5,7 +5,8 @@ production calibration stack is built: a dependency graph of calibration experim
 calibration state, tests and CI. Planned next: ML for faster calibration and drift handling, and MLOps
 infrastructure around it.
 
-> Status: **stage 1 of 4**. Virtual QPU + three calibration nodes + graph runner + tests/CI.
+> Status: **stage 2 in progress**. Six calibration nodes with fitted plots, randomized benchmarking,
+> tests and CI. Infrastructure (data store, MLflow, Docker) and QUAlibrate integration are next.
 
 ## Why
 
@@ -16,29 +17,51 @@ Machines' [QUAlibrate](https://github.com/qua-platform/qualibrate) organise it t
 reproduces that workflow end to end on a physics simulator, so the ML and infrastructure layers can be
 developed and benchmarked without hardware.
 
-## What's here (stage 1)
+## Calibration graph
 
-| Component | What it does |
+```
+qubit_spectroscopy -> rabi -> ramsey -> drag -> randomized_benchmarking
+                       \-> readout_discrimination
+```
+
+| Node | What it does |
 |---|---|
-| `qcal.sim.VirtualQPU` | 3-level transmons simulated with [QuTiP](https://qutip.org) (Lindblad master equation, exact propagators): detuning, anharmonicity, T1/T2 decoherence, readout assignment errors and shot noise. True parameters are hidden from calibration code. |
-| `qcal.nodes.qubit_spectroscopy` | Coarse high-power sweep, then fine low-power sweep; Lorentzian fit → qubit frequency. |
-| `qcal.nodes.rabi` | Amplitude sweep of a 20 ns pulse; cosine fit → π-pulse amplitude. |
-| `qcal.nodes.ramsey` | π/2 – delay – π/2 with a deliberate 2 MHz detuning; damped-cosine fit → refined frequency and T2*. |
-| `qcal.graph.CalibrationGraph` | Runs nodes in dependency order per qubit; a failed node skips its descendants. |
-| `qcal.state.CalibrationState` | Calibrated parameters with timestamps and a full update history (JSON). |
+| `qubit_spectroscopy` | Coarse high-power sweep, then fine low-power sweep; Lorentzian fit → qubit frequency. |
+| `rabi` | Amplitude sweep of a 20 ns Gaussian pulse; cosine fit → π-pulse amplitude. |
+| `ramsey` | π/2 – delay – π/2 with a deliberate 2 MHz detuning; damped-cosine fit → refined frequency and T2*. |
+| `drag` | X90–Y180 vs Y90–X180 swept over the DRAG coefficient β; the crossing of the two line fits cancels phase errors from the third transmon level. |
+| `readout_discrimination` | Single-shot IQ points for \|0⟩ and \|1⟩; linear discriminant analysis (train/test split) → threshold and assignment matrix. |
+| `randomized_benchmarking` | Random Clifford sequences + inverse; fit A·pᵐ + B → error per Clifford and per gate. A check node: pass/fail against a threshold. |
 
-Example results on a randomly generated 2-qubit device (`configs/default.yaml`, seed 7), compared with
-the simulator's hidden true values:
+Supporting pieces:
+- **`qcal.sim.VirtualQPU`:** 3-level transmons simulated with [QuTiP](https://qutip.org) (Lindblad master equation, exact piecewise-constant propagators). It includes Gaussian/DRAG pulses with X/Y phases, T1/T2, readout assignment error, single-shot IQ readout with T1 decay during readout, and shot noise. True parameters are hidden from calibration code.
+- **`qcal.graph.CalibrationGraph`:** runs nodes in dependency order per qubit; a failed node skips its descendants.
+- **`qcal.state.CalibrationState`:** calibrated parameters with timestamps and a full update history (JSON).
 
-| Qubit | Frequency error | π-amplitude error | T2* vs true T2 |
+### Results
+
+Randomly generated 2-qubit device (`configs/default.yaml`, seed 7), compared with the simulator's
+hidden true values:
+
+| Qubit | Frequency error | π-amplitude error | T2* (fit) vs T2 (true) | Readout fidelity | DRAG β |
+|---|---|---|---|---|---|
+| q0 | 0.6 kHz | +0.3% | 36.2 vs 39.2 µs | 0.980 | 0.585 |
+| q1 | 0.2 kHz | −0.03% | 43.1 vs 42.3 µs | 0.987 | 0.581 |
+
+**DRAG matters.** Randomized benchmarking, error per physical gate (mean ± sd over 3 RB seeds):
+
+| Qubit | β = 0 | β calibrated | Coherence limit ≈ t_g/3·(1/T1 + 1/T2) |
 |---|---|---|---|
-| q0 | < 1 kHz | +0.2% | 40.5 vs 39.2 µs |
-| q1 | < 1 kHz | −0.3% | 45.7 vs 44.5 µs |
+| q0 | 1.10e-3 ± 0.07e-3 | 2.7e-4 ± 1.1e-4 | 2.8e-4 |
+| q1 | 7.4e-4 ± 1.5e-4 | 3.3e-4 ± 0.5e-4 | 2.9e-4 |
 
 <p>
 <img src="docs/img/q0_qubit_spectroscopy.png" width="32%">
 <img src="docs/img/q0_rabi.png" width="32%">
 <img src="docs/img/q0_ramsey.png" width="32%">
+<img src="docs/img/q0_drag.png" width="32%">
+<img src="docs/img/q0_readout_discrimination.png" width="32%">
+<img src="docs/img/q0_randomized_benchmarking.png" width="32%">
 </p>
 
 ## Quick start
@@ -46,14 +69,14 @@ the simulator's hidden true values:
 ```bash
 pip install -e ".[dev]"
 qcal run --config configs/default.yaml      # writes runs/<timestamp>/{state,results,truth}.json + plots
-pytest                                      # 12 tests, ~25 s
+pytest                                      # 17 tests, ~30 s
 ```
 
 ## Roadmap
 
 1. **Stage 1 (done):** virtual QPU, spectroscopy → Rabi → Ramsey, graph runner, tests, CI.
-2. **Stage 2:** full graph (DRAG, readout discrimination, randomized-benchmarking check); QUAlibrate
-   node wrappers; data pipeline; MLflow tracking; Docker.
+2. **Stage 2:** ✅ DRAG, readout discrimination, randomized benchmarking, fitted plots. Next: data
+   store, MLflow tracking, Docker; QUAlibrate node wrappers.
 3. **Stage 3, ML:** drifting device; adaptive/Bayesian experiment design vs grid sweeps (fewer shots);
    drift forecasting to decide *when* to recalibrate vs a fixed schedule; anomaly detection on
    calibration history. Each one benchmarked against its baseline.
@@ -61,8 +84,10 @@ pytest                                      # 12 tests, ~25 s
 
 ## Limitations
 
-The simulator models single, uncoupled qubits with Markovian noise and square pulses. It has no
-crosstalk, no flux noise spectrum and no resonator dynamics. Results show the pipeline works; they
+The simulator models single, uncoupled qubits with Markovian noise. It has no crosstalk, no flux
+noise spectrum and no resonator dynamics. Single-shot IQ readout and the averaged readout
+(assignment errors p01/p10) are separate hidden models, so they are not mutually consistent.
+RB error estimates vary by about ±40% between RB seeds at this sequence count. Results show the pipeline works; they
 say nothing about performance on real hardware.
 
 ## License

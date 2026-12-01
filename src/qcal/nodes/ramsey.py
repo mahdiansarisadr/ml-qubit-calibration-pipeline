@@ -33,7 +33,9 @@ def ramsey(
         return NodeResult("ramsey", qubit, False, message="needs f_q and amp_pi")
     f_drive = cal.f_q - detuning
     delays = np.linspace(0.0, t_max, n_points)
-    y = qpu.ramsey(qubit, f_drive, cal.amp_pi / 2, cal.pi_duration, delays, shots=shots)
+    y = qpu.ramsey(
+        qubit, f_drive, cal.amp_pi / 2, cal.pi_duration, delays, shots=shots, beta=cal.drag_beta or 0.0
+    )
 
     f0 = dominant_frequency(delays, y)
     p0 = [f0, t_max, (np.max(y) - np.min(y)) / 2, 0.0, np.mean(y)]
@@ -54,6 +56,8 @@ def ramsey(
     )
     if popt is not None:
         result.fit = {"fringe_freq": float(popt[0]), "t2_star": float(popt[1]), "r2": r2}
+        xf = np.linspace(0, t_max, 2000)
+        result.fit_curve = {"x": xf.tolist(), "y": ramsey_model(xf, *popt).tolist()}
     if ok:
         f_new = f_drive + popt[0]
         result.updates = {"f_q": float(f_new), "t2_star": float(popt[1])}

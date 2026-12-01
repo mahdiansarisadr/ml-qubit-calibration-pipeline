@@ -15,6 +15,14 @@ class QubitCalibration(BaseModel):
     amp_pi: float | None = None  # drive amplitude of a pi pulse
     pi_duration: float = 20.0  # ns
     t2_star: float | None = None  # ns
+    drag_beta: float | None = None  # DRAG quadrature coefficient
+    readout_fidelity: float | None = None
+    readout_p01: float | None = None
+    readout_p10: float | None = None
+    disc_w_i: float | None = None  # linear discriminator: w . (I, Q) + b > 0 -> |1>
+    disc_w_q: float | None = None
+    disc_b: float | None = None
+    error_per_gate: float | None = None  # from randomized benchmarking
     updated_at: dict[str, str] = Field(default_factory=dict)  # parameter -> ISO timestamp
 
 

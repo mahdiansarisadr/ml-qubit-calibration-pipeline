@@ -10,7 +10,13 @@ from qcal.nodes import NODES, NodeResult
 from qcal.sim import VirtualQPU
 from qcal.state import CalibrationState
 
-DEFAULT_EDGES = [("qubit_spectroscopy", "rabi"), ("rabi", "ramsey")]
+DEFAULT_EDGES = [
+    ("qubit_spectroscopy", "rabi"),
+    ("rabi", "ramsey"),
+    ("ramsey", "drag"),
+    ("rabi", "readout_discrimination"),
+    ("drag", "randomized_benchmarking"),
+]
 
 
 class CalibrationGraph:

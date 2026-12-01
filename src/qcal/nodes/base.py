@@ -21,6 +21,7 @@ class NodeResult:
     updates: dict[str, float] = field(default_factory=dict)
     fit: dict[str, float] = field(default_factory=dict)
     data: dict[str, list[float]] = field(default_factory=dict)
+    fit_curve: dict[str, list[float] | float] = field(default_factory=dict)
     message: str = ""
     shots_used: int = 0
 
