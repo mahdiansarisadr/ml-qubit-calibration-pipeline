@@ -5,8 +5,9 @@ production calibration stack is built: a dependency graph of calibration experim
 calibration state, tests and CI. Planned next: ML for faster calibration and drift handling, and MLOps
 infrastructure around it.
 
-> Status: **stage 2 in progress**. Six calibration nodes with fitted plots, randomized benchmarking,
-> Parquet run store, MLflow tracking, Docker, tests and CI. QUAlibrate integration is next.
+> Status: **stage 2 complete**. Six calibration nodes with fitted plots and randomized benchmarking,
+> running standalone or inside QUAlibrate; Parquet run store, MLflow tracking, Docker, tests and CI.
+> Next: stage 3, ML for faster calibration and drift.
 
 ## Why
 
@@ -67,11 +68,11 @@ hidden true values:
 ## Quick start
 
 ```bash
-pip install -e ".[dev,tracking]"
+pip install -e ".[dev,tracking,qualibrate]"   # the qualibrate extra installs on Python 3.12+ only
 qcal run --config configs/default.yaml      # one calibration run -> runs/<run_id>/
 qcal run --config configs/default.yaml --mlflow   # ... and log it to MLflow (./mlruns or $MLFLOW_TRACKING_URI)
 qcal history                                # node results across all stored runs
-pytest                                      # 20 tests
+pytest                                      # 23 tests
 ```
 
 With Docker (MLflow server + calibration runner):
@@ -80,6 +81,27 @@ With Docker (MLflow server + calibration runner):
 docker compose up -d mlflow                 # MLflow UI on http://localhost:5000
 docker compose run --rm calibrate           # runs the graph, writes ./runs, logs to MLflow
 ```
+
+## Running in QUAlibrate
+
+The same nodes run inside Quantum Machines' [QUAlibrate](https://github.com/qua-platform/qualibrate)
+(v2.0, Python 3.12+: on 3.11 QUAlibrate 2.0 pins an older numpy than this repo needs). Each calibration is a QUAlibrate node script in [`qualibrate_nodes/`](qualibrate_nodes), and
+`qcal_full_calibration.py` composes them into a QUAlibrate graph with the same dependencies.
+
+- **Parameters.** Each node's NodeParameters class is generated from the qcal node's keyword
+  arguments, so every sweep setting can be edited in the QUAlibrate UI.
+- **Outcomes.** Nodes report outcomes per qubit, so QUAlibrate drops a failed qubit from downstream
+  nodes.
+- **State.** Calibration state persists between nodes in a JSON file.
+
+```bash
+qualibrate config --auto-accept --project qcal \
+    --calibration-library-folder "$PWD/qualibrate_nodes"
+qualibrate start            # web UI: run single nodes or the full graph against the virtual QPU
+```
+
+On the default 2-qubit device the full QUAlibrate graph calibrates both qubits in about 27 s, with
+results matching `qcal run`.
 
 ## Infrastructure
 
@@ -91,13 +113,13 @@ Every run is reproducible and queryable:
 | `qcal.store.load_history` | Concatenates results across runs into one DataFrame. This is the training data for drift forecasting and anomaly detection in stage 3. |
 | `qcal.tracking` | Optional MLflow logging: config as params, per-qubit fit metrics, run metadata as tags, all run files as artifacts. |
 | `Dockerfile`, `docker-compose.yml` | Non-root runner image; MLflow server (SQLite backend, pinned version) built from `docker/mlflow.Dockerfile`. |
-| CI | Ruff lint/format, pytest on Python 3.11 and 3.12 (including the MLflow test), Docker image builds. |
+| CI | Ruff lint/format, pytest on Python 3.11 and 3.12 (including the MLflow test; QUAlibrate tests run on 3.12), Docker image builds. |
 
 ## Roadmap
 
 1. **Stage 1 (done):** virtual QPU, spectroscopy → Rabi → Ramsey, graph runner, tests, CI.
 2. **Stage 2:** ✅ DRAG, readout discrimination, randomized benchmarking, fitted plots; ✅ Parquet run
-   store, MLflow tracking, Docker. Next: QUAlibrate node wrappers.
+   store, MLflow tracking, Docker; ✅ QUAlibrate node library and graph.
 3. **Stage 3, ML:** drifting device; adaptive/Bayesian experiment design vs grid sweeps (fewer shots);
    drift forecasting to decide *when* to recalibrate vs a fixed schedule; anomaly detection on
    calibration history. Each one benchmarked against its baseline.

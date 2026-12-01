@@ -19,12 +19,14 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - name: Install
-        run: pip install -e ".[dev,tracking]"
+        run: pip install -e ".[dev,tracking,qualibrate]"
       - name: Lint
         run: |
-          ruff check src tests
-          ruff format --check src tests
+          ruff check src tests qualibrate_nodes
+          ruff format --check src tests qualibrate_nodes
       - name: Test
+        env:
+          MPLBACKEND: Agg
         run: pytest
 
   docker:
