@@ -1,3 +1,4 @@
+from qcal.nodes.adaptive_ramsey import adaptive_ramsey, ramsey_phase_reference
 from qcal.nodes.base import NodeResult
 from qcal.nodes.drag import drag
 from qcal.nodes.rabi import rabi
@@ -13,10 +14,14 @@ NODES = {
     "drag": drag,
     "readout_discrimination": readout_discrimination,
     "randomized_benchmarking": randomized_benchmarking,
+    "ramsey_phase_reference": ramsey_phase_reference,
+    "adaptive_ramsey": adaptive_ramsey,
 }
 
 __all__ = [
     "NODES",
+    "adaptive_ramsey",
+    "ramsey_phase_reference",
     "NodeResult",
     "drag",
     "qubit_spectroscopy",
