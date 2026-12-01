@@ -6,7 +6,7 @@ calibration state, tests and CI. Planned next: ML for faster calibration and dri
 infrastructure around it.
 
 > Status: **stage 2 in progress**. Six calibration nodes with fitted plots, randomized benchmarking,
-> tests and CI. Infrastructure (data store, MLflow, Docker) and QUAlibrate integration are next.
+> Parquet run store, MLflow tracking, Docker, tests and CI. QUAlibrate integration is next.
 
 ## Why
 
@@ -67,16 +67,37 @@ hidden true values:
 ## Quick start
 
 ```bash
-pip install -e ".[dev]"
-qcal run --config configs/default.yaml      # writes runs/<timestamp>/{state,results,truth}.json + plots
-pytest                                      # 17 tests, ~30 s
+pip install -e ".[dev,tracking]"
+qcal run --config configs/default.yaml      # one calibration run -> runs/<run_id>/
+qcal run --config configs/default.yaml --mlflow   # ... and log it to MLflow (./mlruns or $MLFLOW_TRACKING_URI)
+qcal history                                # node results across all stored runs
+pytest                                      # 20 tests
 ```
+
+With Docker (MLflow server + calibration runner):
+
+```bash
+docker compose up -d mlflow                 # MLflow UI on http://localhost:5000
+docker compose run --rm calibrate           # runs the graph, writes ./runs, logs to MLflow
+```
+
+## Infrastructure
+
+Every run is reproducible and queryable:
+
+| Piece | What it does |
+|---|---|
+| `qcal.store.RunStore` | One folder per run with `meta.json` (run id, git commit, config hash, version, runtime, total shots), `config.yaml`, `results.parquet` (one row per qubit × node: success, shots, fit metrics, parameter updates), raw sweep data as Parquet, calibration state, ground truth and plots. |
+| `qcal.store.load_history` | Concatenates results across runs into one DataFrame. This is the training data for drift forecasting and anomaly detection in stage 3. |
+| `qcal.tracking` | Optional MLflow logging: config as params, per-qubit fit metrics, run metadata as tags, all run files as artifacts. |
+| `Dockerfile`, `docker-compose.yml` | Non-root runner image; MLflow server (SQLite backend, pinned version) built from `docker/mlflow.Dockerfile`. |
+| CI | Ruff lint/format, pytest on Python 3.11 and 3.12 (including the MLflow test), Docker image builds. |
 
 ## Roadmap
 
 1. **Stage 1 (done):** virtual QPU, spectroscopy → Rabi → Ramsey, graph runner, tests, CI.
-2. **Stage 2:** ✅ DRAG, readout discrimination, randomized benchmarking, fitted plots. Next: data
-   store, MLflow tracking, Docker; QUAlibrate node wrappers.
+2. **Stage 2:** ✅ DRAG, readout discrimination, randomized benchmarking, fitted plots; ✅ Parquet run
+   store, MLflow tracking, Docker. Next: QUAlibrate node wrappers.
 3. **Stage 3, ML:** drifting device; adaptive/Bayesian experiment design vs grid sweeps (fewer shots);
    drift forecasting to decide *when* to recalibrate vs a fixed schedule; anomaly detection on
    calibration history. Each one benchmarked against its baseline.

@@ -19,10 +19,21 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - name: Install
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,tracking]"
       - name: Lint
         run: |
           ruff check src tests
           ruff format --check src tests
       - name: Test
         run: pytest
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build runner image
+        run: docker build -t qcal .
+      - name: Smoke test (help)
+        run: docker run --rm qcal --help
+      - name: Build MLflow image
+        run: docker build -f docker/mlflow.Dockerfile -t qcal-mlflow .
