@@ -1,0 +1,19 @@
+# Default calibration run: 2 random transmons, spectroscopy -> Rabi -> Ramsey.
+device:
+  n_qubits: 2
+  seed: 7
+
+nodes:
+  qubit_spectroscopy:
+    f_min: 4.7
+    f_max: 5.5
+    shots: 1000
+  rabi:
+    amp_max: 2.0
+    n_points: 41
+    shots: 1000
+  ramsey:
+    detuning: 0.002
+    t_max: 4000.0
+    n_points: 201
+    shots: 1000
