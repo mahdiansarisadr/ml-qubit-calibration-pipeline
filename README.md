@@ -115,12 +115,33 @@ Every run is reproducible and queryable:
 | `Dockerfile`, `docker-compose.yml` | Non-root runner image; MLflow server (SQLite backend, pinned version) built from `docker/mlflow.Dockerfile`. |
 | CI | Ruff lint/format, pytest on Python 3.11 and 3.12 (including the MLflow test; QUAlibrate tests run on 3.12), Docker image builds. |
 
+## Drifting device
+
+Real qubits do not stay calibrated. `qcal.sim.DriftingQPU` adds a wall clock to the virtual QPU.
+Each shot takes `rep_time` (200 µs by default), and the hidden parameters drift underneath:
+
+- **Frequency.** An Ornstein-Uhlenbeck wander (15 kHz std, 2 h correlation time) plus a slow random
+  walk. On qubits with a two-level-system (TLS) defect, a telegraph signal also shifts the frequency
+  by 40–120 kHz while the TLS is on.
+- **T1.** Log-normal fluctuations (1 h correlation time), and lower while a TLS is on. T2 follows
+  T1 at fixed pure dephasing.
+- **Drive strength.** A slow random walk (e.g. amplifier gain), which detunes the calibrated
+  π-pulse amplitude.
+
+All processes are stepped exactly, so results do not depend on step size. The truth is recorded
+every minute, for scoring only. `python experiments/drift_day.py` draws one simulated day:
+
+![One simulated day of drift](docs/img/drift_day.png)
+
+The drift parameters are plausible orders of magnitude for transmons, not fitted to a specific
+device.
+
 ## Roadmap
 
 1. **Stage 1 (done):** virtual QPU, spectroscopy → Rabi → Ramsey, graph runner, tests, CI.
 2. **Stage 2:** ✅ DRAG, readout discrimination, randomized benchmarking, fitted plots; ✅ Parquet run
    store, MLflow tracking, Docker; ✅ QUAlibrate node library and graph.
-3. **Stage 3, ML:** drifting device; adaptive/Bayesian experiment design vs grid sweeps (fewer shots);
+3. **Stage 3, ML:** ✅ drifting device; adaptive/Bayesian experiment design vs grid sweeps (fewer shots);
    drift forecasting to decide *when* to recalibrate vs a fixed schedule; anomaly detection on
    calibration history. Each one benchmarked against its baseline.
 4. **Stage 4:** monitoring dashboard and write-up.
