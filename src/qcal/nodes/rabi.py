@@ -26,7 +26,7 @@ def rabi(
     if cal.f_q is None:
         return NodeResult("rabi", qubit, False, message="needs f_q from spectroscopy")
     amps = np.linspace(0.0, amp_max, n_points)
-    y = qpu.rabi(qubit, cal.f_q, amps, duration=cal.pi_duration, shots=shots)
+    y = qpu.rabi(qubit, cal.f_q, amps, duration=cal.pi_duration, shots=shots, beta=cal.drag_beta or 0.0)
 
     f_osc = dominant_frequency(amps, y)  # oscillations per unit amplitude
     amp_pi0 = 0.5 / f_osc if f_osc > 0 else amp_max / 2
@@ -42,6 +42,8 @@ def rabi(
     )
     if popt is not None:
         result.fit = {"amp_pi": float(popt[0]), "contrast": float(popt[1]), "r2": r2}
+        xf = np.linspace(0, amp_max, 400)
+        result.fit_curve = {"x": xf.tolist(), "y": rabi_model(xf, *popt).tolist()}
     if ok:
         result.updates = {"amp_pi": float(popt[0])}
         result.message = f"amp_pi = {popt[0]:.4f} (R^2 = {r2:.3f})"

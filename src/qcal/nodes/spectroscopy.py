@@ -67,6 +67,8 @@ def qubit_spectroscopy(
     )
     if fit is not None:
         result.fit = {"f0": float(fit[0]), "hwhm": float(abs(fit[1])), "height": float(fit[2]), "r2": r2}
+        xf = np.linspace(fine_f[0], fine_f[-1], 800)
+        result.fit_curve = {"x": xf.tolist(), "y": lorentzian(xf, *fit).tolist()}
     if ok:
         result.updates = {"f_q": float(fit[0])}
         result.message = f"f_q = {fit[0]:.6f} GHz (R^2 = {r2:.3f})"

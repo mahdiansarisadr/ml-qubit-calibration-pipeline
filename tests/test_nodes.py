@@ -44,7 +44,8 @@ def test_rabi_requires_frequency(qpu):
 
 def test_graph_runs_in_order_and_updates_state(qpu):
     state = CalibrationState()
-    results = CalibrationGraph().run(qpu, state, ["q0"], params={"qubit_spectroscopy": SPEC})
+    graph = CalibrationGraph(edges=[("qubit_spectroscopy", "rabi"), ("rabi", "ramsey")])
+    results = graph.run(qpu, state, ["q0"], params={"qubit_spectroscopy": SPEC})
     assert [r.node for r in results] == ["qubit_spectroscopy", "rabi", "ramsey"]
     assert all(r.success for r in results)
     assert state.qubits["q0"].f_q == pytest.approx(TRUE.f_q, abs=10e-6)
