@@ -44,3 +44,13 @@ def test_experiments_advance_the_clock():
     assert np.isclose(d.clock, 50 * 200 * 100e-6)
     d.readout_iq("q0", False, shots=1000)
     assert np.isclose(d.clock, 1.0 + 1000 * 100e-6)
+
+
+def test_drift_does_not_depend_on_how_the_clock_is_advanced():
+    a, b = DriftingQPU.random(2, seed=4), DriftingQPU.random(2, seed=4)
+    a.idle(7200.5)
+    for _ in range(120):
+        b.idle(60.0)
+    b.idle(0.5)
+    assert a.truth("q1") == b.truth("q1")
+    assert pd.DataFrame(a.history).equals(pd.DataFrame(b.history))

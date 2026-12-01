@@ -22,6 +22,10 @@ Measurement model (verified numerically against the simulator; delta in GHz, t i
 
 Using two or more phases makes the sign of delta observable, so no deliberate detuning is needed.
 
+Optionally the prior is a mixture of the Gaussian and a small-weight wide Gaussian ("the frequency
+may have jumped"). The expected-variance design then spends a few short-delay shots to rule a jump
+in or out before going to long delays, where a jump would otherwise hide behind an alias.
+
 The posterior lives on a grid. When it becomes narrow compared with the grid, the grid is rebuilt
 around it and the posterior is recomputed exactly from the prior and all data so far. Resolution
 therefore follows the posterior, with no approximation from interpolation.
@@ -32,7 +36,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import numpy as np
-from scipy.special import gammaln
+from scipy.special import gammaln, logsumexp
 
 N_GRID = 801
 
@@ -56,10 +60,21 @@ class BayesRamsey:
     b: float = 0.5
     t0: float = 20.0  # ns
     phi0: float = 0.0  # rad
+    mix_weight: float = 0.0  # optional wide prior component ("the frequency jumped")
+    mix_std: float = 0.0  # GHz
     records: list[RamseyRecord] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        self._make_grid(self.prior_mean, 6 * self.prior_std)
+        self._n_grid = N_GRID if self.mix_weight == 0 else 4 * N_GRID
+        width = self.prior_std if self.mix_weight == 0 else max(self.prior_std, self.mix_std)
+        self._make_grid(self.prior_mean, 6 * width)
+
+    def log_prior(self, delta: np.ndarray) -> np.ndarray:
+        narrow = -0.5 * ((delta - self.prior_mean) / self.prior_std) ** 2 - np.log(self.prior_std)
+        if self.mix_weight == 0:
+            return narrow
+        wide = -0.5 * ((delta - self.prior_mean) / self.mix_std) ** 2 - np.log(self.mix_std)
+        return np.logaddexp(np.log1p(-self.mix_weight) + narrow, np.log(self.mix_weight) + wide)
 
     # ---------------------------------------------------------------- model
     def p1(self, delta: np.ndarray, t: float, phase: float) -> np.ndarray:
@@ -72,8 +87,8 @@ class BayesRamsey:
 
     # ---------------------------------------------------------------- posterior
     def _make_grid(self, centre: float, half_width: float) -> None:
-        self.grid = np.linspace(centre - half_width, centre + half_width, N_GRID)
-        logp = -0.5 * ((self.grid - self.prior_mean) / self.prior_std) ** 2
+        self.grid = np.linspace(centre - half_width, centre + half_width, self._n_grid)
+        logp = self.log_prior(self.grid)
         for r in self.records:
             logp = logp + self._loglik(self.grid, r)
         self._set(logp)
@@ -100,6 +115,7 @@ class BayesRamsey:
         step = self.grid[1] - self.grid[0]
         # rebuild when the posterior is narrow relative to the grid (but keep it well resolved)
         if self.std < span / 40 or self.std < 4 * step:
+            self._n_grid = N_GRID
             self._make_grid(self.mean, max(12 * self.std, 1e-9))
 
     # ---------------------------------------------------------------- design
@@ -134,3 +150,30 @@ def candidate_delays(t2: float, n: int = 24, t_min: float = 40.0) -> np.ndarray:
 
 
 PHASES = np.array([0.0, np.pi / 2, np.pi, 3 * np.pi / 2])
+
+
+def log_likelihood(model: BayesRamsey, grid: np.ndarray) -> np.ndarray:
+    """Log-likelihood of all of the model's records at each detuning in `grid`."""
+    out = np.zeros_like(grid)
+    for r in model.records:
+        out += model._loglik(grid, r)
+    return out
+
+
+def log_evidence(model: BayesRamsey, mean: float, std: float, half_width: float, n: int = 8001) -> float:
+    """log p(data | delta ~ N(mean, std)), integrated on a fine grid of +/- half_width around mean."""
+    grid = np.linspace(mean - half_width, mean + half_width, n)
+    logprior = -0.5 * ((grid - mean) / std) ** 2 - np.log(std * np.sqrt(2 * np.pi))
+    return float(logsumexp(log_likelihood(model, grid) + logprior) + np.log(grid[1] - grid[0]))
+
+
+def likelihood_moments(model: BayesRamsey, centre: float, half_width: float, n: int = 4001):
+    """Mean and variance of the normalised likelihood (flat prior) within centre +/- half_width.
+    This is the data-only "measurement" of delta, used to learn the drift rate without the forecast
+    prior shrinking the increments."""
+    grid = np.linspace(centre - half_width, centre + half_width, n)
+    ll = log_likelihood(model, grid)
+    w = np.exp(ll - ll.max())
+    w /= w.sum()
+    m = float(w @ grid)
+    return m, float(w @ (grid - m) ** 2)

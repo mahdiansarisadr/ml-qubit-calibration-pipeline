@@ -15,9 +15,12 @@ explicit model of that to `VirtualQPU`:
 - **Drive strength.** rabi_rate(t) = rabi_rate_0 * (1 + z(t)), with z a slow random walk (for
   example, amplifier gain drift). This detunes calibrated pi-pulse amplitudes.
 
-Time is wall-clock seconds. The processes are stepped exactly (OU by its exact discretisation, the
-telegraph signal by sampling the parity of a Poisson number of switches), so a single large step
-has the same statistics as many small ones.
+Time is wall-clock seconds. The drift is generated on a fixed 1-second grid (a "tape"), in chunks
+of one hour, and held constant within each second. OU processes use their exact AR(1)
+discretisation, and the telegraph signal switches with probability 1 - exp(-rate * 1 s) per second.
+Because the tape does not depend on how the clock is advanced, two calibration policies run on the
+same seed see exactly the same hidden trajectory (common random numbers), which makes policy
+comparisons paired and fair.
 
 Every averaged experiment advances the clock by shots x points x `rep_time` (the repetition time
 per shot, including reset). Single-shot readout does the same. Parameters are frozen *during* one
@@ -34,6 +37,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 
 import numpy as np
+from scipy.signal import lfilter
 
 from qcal.sim.qpu import TransmonParams, VirtualQPU
 
@@ -55,20 +59,13 @@ class DriftParams:
     amp_rw: float = 1.5e-3  # relative drive-strength random walk, per sqrt(hour)
 
 
-@dataclass
-class _DriftState:
-    x_ou: float = 0.0
-    x_rw: float = 0.0
-    tls: int = 0
-    y_t1: float = 0.0
-    z_amp: float = 0.0
+TAPE_DT = 1.0  # s, resolution of the drift tape
+TAPE_CHUNK = 3600  # samples generated at a time
 
 
-def _ou_step(x: float, std: float, tau: float, dt: float, rng: np.random.Generator) -> float:
-    if std == 0.0:
-        return 0.0
-    a = np.exp(-dt / tau)
-    return float(a * x + std * np.sqrt(1 - a * a) * rng.normal())
+def _ar1(e: np.ndarray, a: float, x0: float) -> np.ndarray:
+    """x_k = a x_{k-1} + e_k for k = 1..n, starting from x0 (vectorised AR(1))."""
+    return lfilter([1.0], [1.0, -a], e, zi=[a * x0])[0]
 
 
 @dataclass
@@ -89,13 +86,16 @@ class DriftingQPU(VirtualQPU):
             self._tphi[q] = 1.0 / rate_phi if rate_phi > 0 else np.inf
         for q in self.qubits:
             self.drift.setdefault(q, DriftParams())
-        # a separate RNG for drift, so shot noise and drift are independent streams
-        self._drift_rng = np.random.default_rng(self.seed + 10_007)
-        self._state = {q: _DriftState() for q in self.qubits}
+        # a separate RNG per qubit for drift, so shot noise and drift are independent streams
+        self._drift_rng = {
+            q: np.random.default_rng([self.seed, 10_007, i]) for i, q in enumerate(self.qubits)
+        }
+        names = ("x_ou", "x_rw", "tls", "y_t1", "z_amp")
+        self._tape = {q: {k: np.zeros(1) for k in names} for q in self.qubits}
         self.history: list[dict[str, float]] = []
-        self._next_record = 0.0
+        self._n_recorded = 0
         self._apply()
-        self._record()
+        self._record_until(0.0)
 
     @classmethod
     def random(cls, n_qubits: int = 2, seed: int = 0, tls_qubits: tuple[int, ...] = (1,), **kwargs):
@@ -111,74 +111,89 @@ class DriftingQPU(VirtualQPU):
             drift[q] = d
         return cls(qubits=base.qubits, seed=base.seed, drift=drift, **kwargs)
 
+    # ------------------------------------------------------------------ the drift tape
+    def _extend_tape(self, q: str, n_needed: int) -> None:
+        tape, d, rng = self._tape[q], self.drift[q], self._drift_rng[q]
+        while len(tape["x_ou"]) < n_needed:
+            n = TAPE_CHUNK
+            e = rng.normal(size=(5, n))
+            a_f = np.exp(-TAPE_DT / d.freq_ou_tau)
+            a_t = np.exp(-TAPE_DT / d.t1_tau)
+            flips = (
+                rng.random(n) < (1 - np.exp(-d.tls_rate * TAPE_DT))
+                if d.tls_shift != 0.0
+                else np.zeros(n, bool)
+            )
+            new = {
+                "x_ou": _ar1(d.freq_ou_std * np.sqrt(1 - a_f**2) * e[0], a_f, tape["x_ou"][-1]),
+                "x_rw": tape["x_rw"][-1] + np.cumsum(d.freq_rw * np.sqrt(TAPE_DT / HOUR) * e[1]),
+                "tls": (tape["tls"][-1] + np.cumsum(flips)) % 2,
+                "y_t1": _ar1(d.t1_log_std * np.sqrt(1 - a_t**2) * e[2], a_t, tape["y_t1"][-1]),
+                "z_amp": tape["z_amp"][-1] + np.cumsum(d.amp_rw * np.sqrt(TAPE_DT / HOUR) * e[3]),
+            }
+            for k, v in new.items():
+                tape[k] = np.concatenate([tape[k], v])
+
+    def _at(self, q: str, t: float) -> dict[str, float]:
+        i = int(np.floor(t / TAPE_DT + 1e-9))
+        self._extend_tape(q, i + 1)
+        return {k: float(v[i]) for k, v in self._tape[q].items()}
+
     # ------------------------------------------------------------------ clock and drift
     def truth(self, qubit: str) -> TransmonParams:
         """Current hidden parameters (for scoring only)."""
         return replace(self.qubits[qubit])
 
     def tls_on(self, qubit: str) -> bool:
-        return bool(self._state[qubit].tls)
+        return bool(self._at(qubit, self.clock)["tls"])
 
     def idle(self, seconds: float) -> None:
         """Let wall-clock time pass with no calibration experiment (e.g. user jobs run)."""
         self.advance(seconds)
 
     def advance(self, seconds: float) -> None:
-        """Step all drift processes forward, recording truth at least every `record_every` s."""
+        """Move the clock forward, recording truth every `record_every` seconds."""
         if seconds < 0:
             raise ValueError("time only moves forward")
-        end = self.clock + seconds
-        while True:
-            target = min(end, self._next_record)
-            if target > self.clock:
-                self._step(target - self.clock)
-                self.clock = target
-            if self.clock >= self._next_record:
-                self._apply()
-                self._record()  # sets _next_record past the clock, so the loop progresses
-            if self.clock >= end:
-                break
+        self.clock += seconds
+        self._record_until(self.clock)
         self._apply()
 
-    def _step(self, dt: float) -> None:
-        rng = self._drift_rng
-        for q, s in self._state.items():
-            d = self.drift[q]
-            s.x_ou = _ou_step(s.x_ou, d.freq_ou_std, d.freq_ou_tau, dt, rng)
-            s.x_rw += d.freq_rw * np.sqrt(dt / HOUR) * rng.normal()
-            if d.tls_shift != 0.0 and rng.poisson(d.tls_rate * dt) % 2 == 1:
-                s.tls = 1 - s.tls
-            s.y_t1 = _ou_step(s.y_t1, d.t1_log_std, d.t1_tau, dt, rng)
-            s.z_amp += d.amp_rw * np.sqrt(dt / HOUR) * rng.normal()
+    def _params_at(self, q: str, t: float) -> TransmonParams:
+        base, d, s = self._base[q], self.drift[q], self._at(q, t)
+        tls = s["tls"]
+        t1 = base.t1 * np.exp(s["y_t1"]) * (d.tls_t1_factor if tls else 1.0)
+        t2 = 1.0 / (1.0 / (2.0 * t1) + 1.0 / self._tphi[q])
+        return replace(
+            base,
+            f_q=base.f_q + s["x_ou"] + s["x_rw"] + tls * d.tls_shift,
+            t1=t1,
+            t2=t2,
+            rabi_rate=base.rabi_rate * (1.0 + s["z_amp"]),
+        )
 
     def _apply(self) -> None:
-        for q, base in self._base.items():
-            s, d = self._state[q], self.drift[q]
-            t1 = base.t1 * np.exp(s.y_t1) * (d.tls_t1_factor if s.tls else 1.0)
-            t2 = 1.0 / (1.0 / (2.0 * t1) + 1.0 / self._tphi[q])
-            self.qubits[q] = replace(
-                base,
-                f_q=base.f_q + s.x_ou + s.x_rw + s.tls * d.tls_shift,
-                t1=t1,
-                t2=t2,
-                rabi_rate=base.rabi_rate * (1.0 + s.z_amp),
-            )
+        for q in self._base:
+            self.qubits[q] = self._params_at(q, self.clock)
         self._cache.clear()  # propagators depend on the parameters
 
-    def _record(self) -> None:
-        for q, p in self.qubits.items():
-            self.history.append(
-                {
-                    "time_s": self.clock,
-                    "qubit": q,
-                    "f_q": p.f_q,
-                    "t1": p.t1,
-                    "t2": p.t2,
-                    "rabi_rate": p.rabi_rate,
-                    "tls": float(self._state[q].tls),
-                }
-            )
-        self._next_record = self.clock + self.record_every
+    def _record_until(self, t: float) -> None:
+        while self._n_recorded * self.record_every <= t + 1e-9:
+            tr = self._n_recorded * self.record_every
+            for q in self._base:
+                p = self._params_at(q, tr)
+                self.history.append(
+                    {
+                        "time_s": tr,
+                        "qubit": q,
+                        "f_q": p.f_q,
+                        "t1": p.t1,
+                        "t2": p.t2,
+                        "rabi_rate": p.rabi_rate,
+                        "tls": float(self._at(q, tr)["tls"]),
+                    }
+                )
+            self._n_recorded += 1
 
     # ------------------------------------------------------------------ experiments cost time
     def _measure(self, p: TransmonParams, p_exc: np.ndarray, shots: int) -> np.ndarray:
