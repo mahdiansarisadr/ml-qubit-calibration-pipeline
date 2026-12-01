@@ -25,6 +25,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8,<10", "ruff>=0.6"]
 tracking = ["mlflow>=2.14,<4"]
+qualibrate = ["qualibrate>=2.0,<3"]
 
 [project.scripts]
 qcal = "qcal.cli:main"
