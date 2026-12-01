@@ -2,12 +2,18 @@
 
 Automated calibration of superconducting qubits on a **simulated quantum processor**, built the way a
 production calibration stack is built: a dependency graph of calibration experiments, a versioned
-calibration state, tests and CI. Planned next: ML for faster calibration and drift handling, and MLOps
-infrastructure around it.
+calibration state, tests and CI. On top of it sit MLOps infrastructure and ML methods that make
+calibration cheaper and keep a drifting device calibrated.
 
-> Status: **stage 2 complete**. Six calibration nodes with fitted plots and randomized benchmarking,
-> running standalone or inside QUAlibrate; Parquet run store, MLflow tracking, Docker, tests and CI.
-> Next: stage 3, ML for faster calibration and drift.
+> Status: **stage 3 complete**.
+> - **Calibration.** Six calibration nodes with fitted plots and randomized benchmarking, running
+>   standalone or inside QUAlibrate.
+> - **Infrastructure.** Parquet run store, MLflow tracking, Docker, tests and CI.
+> - **ML on a drifting device.**
+>   - Adaptive Bayesian Ramsey: 1.6–3× more accurate per shot than the best-tuned grid sweep.
+>   - Forecast-driven recalibration tracker: about 6× less frequency error than hourly full
+>     Ramsey, at a quarter of the overhead. It flagged every TLS frequency jump.
+> - **Next:** stage 4, monitoring dashboard and write-up.
 
 ## Why
 
@@ -198,14 +204,90 @@ Caveats:
 - **Scope.** All of this is on the simulator, with a known T2* and a Gaussian prior that contains
   the true offset.
 
+## When to recalibrate: a forecast-driven tracker
+
+A fixed recalibration schedule either wastes device time or lets the frequency drift away.
+`qcal.ml.drift_tracker.FrequencyTracker` decides per qubit:
+
+- **Forecast.** Between checks the frequency is a random walk, so its uncertainty grows as
+  var_post + q·Δt.
+- **Learned drift rate.** The rate q is learned from the tracker's own calibration history by
+  **empirical Bayes**: the q that maximises the marginal likelihood of all past check data.
+  - A log-normal prior and a cap on interval growth keep this loop stable. Without them, a few
+    quiet early checks collapsed q 20× in testing.
+- **When to check.** The next check is due when the forecast std reaches a threshold (2, 3 or
+  5 kHz).
+- **The check.** An adaptive Bayesian Ramsey whose prior is the forecast: narrow, so few shots
+  are needed.
+- **Jump detection.** The prior also includes a 1% "the frequency jumped" component, 150 kHz
+  wide. Its posterior probability (a Bayes factor) is the anomaly score.
+  - Each check starts with two short sentinel delays (2 and 5 µs). Without them, a jump that is a
+    multiple of 1/t is an exact alias at the long delays the design prefers, and was missed in
+    testing.
+
+**Experiment** (`python experiments/recalibration_policies.py`, about 2 h on 2 CPU cores):
+- 3 devices × 2 qubits on the drifting device, 24 simulated hours each. q1 on every device has a TLS
+  defect.
+- Every policy starts from the same calibration and sees **the same hidden drift** (common random
+  numbers from the drift tape).
+- Error is the calibration state's frequency minus the true frequency, sampled every minute.
+- Overhead is the fraction of device time spent calibrating.
+- Data: `results/stage3c_policies.csv` (per device × qubit × policy), `results/stage3c_summary.csv`,
+  `results/stage3c_tracker_events.csv` and `results/stage3c_jump_detection.csv`.
+
+| Policy (mean over 6 qubits) | RMS error (kHz) | p95 error (kHz) | Time with error > 5 kHz | Overhead (% device time) |
+|---|---:|---:|---:|---:|
+| Full Ramsey (stage-1 node) every 60 min | 17.1 | 39.4 | 55% | 1.07 |
+| Full Ramsey every 240 min | 24.5 | 42.9 | 72% | 0.23 |
+| Tuned grid, 5k shots, every 5 min | 6.7 | 7.3 | 14% | 0.34 |
+| Tuned grid, 5k shots, every 30 min | 13.2 | 34.2 | 44% | 0.055 |
+| Adaptive Ramsey every 2 min | 3.9 | 4.7 | 4.0% | 0.14 |
+| Adaptive Ramsey every 10 min | 7.9 | 10.3 | 26% | 0.028 |
+| Adaptive Ramsey every 30 min | 13.2 | 33.9 | 45% | 0.009 |
+| **Tracker, 2 kHz threshold** | **2.8** | **3.4** | **0.9%** | 0.27 |
+| **Tracker, 3 kHz threshold** | **4.1** | **5.0** | **4.9%** | 0.086 |
+| **Tracker, 5 kHz threshold** | **6.7** | **8.2** | **19%** | 0.022 |
+
+![Error vs overhead for each policy](docs/img/recalibration_policies.png)
+
+![What each policy believes on a TLS qubit](docs/img/tracker_timeline.png)
+
+What this shows:
+
+- **Against standard practice.** Full Ramsey every hour leaves 17 kHz RMS error at 1.07% overhead.
+  The 2 kHz tracker leaves 2.8 kHz at 0.27%: about 6× less error at a quarter of the device time.
+  It also beats the tuned 5k-shot grid every 5 minutes on both error and overhead. Most of this gain
+  comes from the cheap adaptive checks of stage 3b.
+- **Against a well-chosen fixed adaptive schedule, the gain is modest.**
+  - On the drift-only qubits (q0), the 3 kHz tracker matches adaptive-every-2-min accuracy
+    (2.29 vs 2.18 kHz RMS) with about 35% less calibration time (0.107% vs 0.163%).
+  - At the 5 kHz threshold it beats adaptive-every-10-min on both error and overhead.
+  - Its practical value is that it finds the cadence itself, from the learned drift rate. A fixed
+    schedule has to be tuned per qubit by hand.
+- **Jump detection.** Over 3 device-days, 31 TLS switches fell between consecutive tracker
+  checks.
+  - Detected at all three thresholds: 31 of 31 (2 kHz), 31 of 31 with 1 false alarm (3 kHz), and 30
+    of 30 (5 kHz).
+  - The flags make these events available as anomalies in the calibration history.
+- **Where the error comes from.** On TLS qubits (q1), the remaining error comes mostly from the
+  minutes between a switch and the next check (RMS 5.9 kHz for q1 vs 2.3 kHz for q0 at the 3 kHz
+  threshold). Detecting switches faster would need more frequent checks or a signal from user jobs.
+
+Caveats:
+
+- **Simulator.** These are simulated devices with a known drift model.
+- **What the tracker assumes.** Its forecast assumes a random walk, which matches the
+  short-timescale behaviour of the simulated OU drift. It also needs a prior drift rate within
+  about an order of magnitude of the truth.
+- **Scope.** Only the frequency is tracked; drive-strength (π-amplitude) drift is not.
+
 ## Roadmap
 
 1. **Stage 1 (done):** virtual QPU, spectroscopy → Rabi → Ramsey, graph runner, tests, CI.
 2. **Stage 2:** ✅ DRAG, readout discrimination, randomized benchmarking, fitted plots; ✅ Parquet run
    store, MLflow tracking, Docker; ✅ QUAlibrate node library and graph.
 3. **Stage 3, ML:** ✅ drifting device; ✅ adaptive/Bayesian experiment design vs grid sweeps (fewer shots);
-   drift forecasting to decide *when* to recalibrate vs a fixed schedule; anomaly detection on
-   calibration history. Each one benchmarked against its baseline.
+   ✅ drift forecasting to decide *when* to recalibrate vs a fixed schedule; ✅ anomaly (jump) detection. Each one benchmarked against its baseline.
 4. **Stage 4:** monitoring dashboard and write-up.
 
 ## Limitations

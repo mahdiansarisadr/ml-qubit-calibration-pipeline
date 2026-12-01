@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import qutip as qt
+from scipy.linalg import expm
 
 Gate = tuple[float, float]  # (rotation angle in units of pi, drive phase in rad)
 
@@ -118,8 +119,21 @@ class VirtualQPU:
         """Constant (square) drive along X, used by continuous-wave spectroscopy."""
         return self._static_h(p, f_drive) + self._drive_h(2 * np.pi * p.rabi_rate * amp)
 
+    def _liouvillian(self, h: qt.Qobj, p: TransmonParams) -> np.ndarray:
+        """Lindblad superoperator as a dense matrix, in QuTiP's column-stacking convention:
+        vec(A rho B) = (B^T kron A) vec(rho). Built with numpy (equal to qutip.liouvillian, checked
+        in the tests) because QuTiP's object overhead dominates for these 9x9 matrices."""
+        hm = h.full()
+        eye = np.eye(hm.shape[0])
+        lv = -1j * (np.kron(eye, hm) - np.kron(hm.T, eye))
+        for c in self._c_ops(p):
+            cm = c.full()
+            cdc = cm.conj().T @ cm
+            lv += np.kron(cm.conj(), cm) - 0.5 * np.kron(eye, cdc) - 0.5 * np.kron(cdc.T, eye)
+        return lv
+
     def _liouvillian_prop(self, h: qt.Qobj, dt: float, p: TransmonParams) -> np.ndarray:
-        return (qt.liouvillian(h, self._c_ops(p)) * dt).expm().full()
+        return expm(self._liouvillian(h, p) * dt)
 
     def _envelopes(self, p: TransmonParams, amp: float, duration: float, beta: float, phase: float):
         """Piecewise-constant complex envelope E_k on n_slices slices, plus the slice length."""

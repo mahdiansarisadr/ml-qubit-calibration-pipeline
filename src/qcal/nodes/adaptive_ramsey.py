@@ -52,6 +52,67 @@ def ramsey_phase_reference(
     )
 
 
+def run_adaptive(
+    qpu: VirtualQPU,
+    cal,
+    qubit: str,
+    prior_mean: float,
+    prior_std: float,
+    target_std: float,
+    shots_per_step: int = 50,
+    max_shots: int = 20_000,
+    contrast_shots: int = 200,
+    mix_weight: float = 0.0,
+    mix_std: float = 0.0,
+    sentinel_delays: tuple[float, ...] = (),
+) -> tuple[BayesRamsey, int, list[tuple]]:
+    """Adaptive Ramsey around the drive frequency cal.f_q. Returns (posterior, shots used, trace).
+    Detunings are relative to cal.f_q (delta = f_q - cal.f_q).
+
+    `sentinel_delays` (ns) are measured first, regardless of the design. A frequency jump equal to a
+    multiple of 1/t is invisible at delay t (it is an alias), and the one-step design, once it has
+    gone to long delays, has no reason to look elsewhere. Two short, incommensurate delays cannot
+    both alias for any jump up to ~1/(2 * shortest delay)."""
+    f_drive = cal.f_q
+    kw = _pulse_kw(cal)
+    phi0 = cal.ramsey_phase_offset or 0.0
+
+    # offset and contrast from the top and bottom of the zero-delay fringe (phases -phi0, pi - phi0)
+    top, bottom = _fringe_at_zero_delay(qpu, qubit, f_drive, kw, [-phi0, np.pi - phi0], contrast_shots)
+    a, b = (top + bottom) / 2, max((top - bottom) / 2, 0.05)
+    post = BayesRamsey(
+        prior_mean,
+        prior_std,
+        cal.t2_star,
+        a=a,
+        b=b,
+        t0=cal.pi_duration,
+        phi0=phi0,
+        mix_weight=mix_weight,
+        mix_std=mix_std,
+    )
+    shots = 2 * contrast_shots
+
+    delays = candidate_delays(cal.t2_star)
+    trace = []
+    plan = [(float(t), None) for t in sentinel_delays]
+    while (plan or post.std > target_std) and shots + shots_per_step <= max_shots:
+        if plan:
+            t = plan.pop(0)[0]
+            ph = post.choose(np.array([t]), PHASES, shots_per_step)[1]
+        else:
+            t, ph = post.choose(delays, PHASES, shots_per_step)
+        # measure at phi and phi + pi with half the shots each: errors in the offset `a` then
+        # cancel to first order instead of turning into a phase (frequency) error
+        half = shots_per_step // 2
+        for p in (ph, ph + np.pi):
+            y = qpu.ramsey(qubit, f_drive, delays=[t], shots=half, phase=p, **kw)[0]
+            post.update(t, p, round(y * half), half)
+        shots += 2 * half
+        trace.append((shots, t, ph, post.mean, post.std))
+    return post, shots, trace
+
+
 def adaptive_ramsey(
     qpu: VirtualQPU,
     state: CalibrationState,
@@ -65,36 +126,16 @@ def adaptive_ramsey(
     cal = state.qubit(qubit)
     if cal.f_q is None or cal.amp_pi is None or cal.t2_star is None:
         return NodeResult("adaptive_ramsey", qubit, False, message="needs f_q, amp_pi and t2_star")
-    f_drive = cal.f_q
-    kw = _pulse_kw(cal)
-    phi0 = cal.ramsey_phase_offset or 0.0
-
-    # offset and contrast from the top and bottom of the zero-delay fringe (phases -phi0, pi - phi0)
-    top, bottom = _fringe_at_zero_delay(qpu, qubit, f_drive, kw, [-phi0, np.pi - phi0], contrast_shots)
-    a, b = (top + bottom) / 2, max((top - bottom) / 2, 0.05)
-    post = BayesRamsey(0.0, prior_std, cal.t2_star, a=a, b=b, t0=cal.pi_duration, phi0=phi0)
-    shots = 2 * contrast_shots
-
-    delays = candidate_delays(cal.t2_star)
-    trace = []
-    while post.std > target_std and shots + shots_per_step <= max_shots:
-        t, ph = post.choose(delays, PHASES, shots_per_step)
-        # measure at phi and phi + pi with half the shots each: errors in the offset `a` then
-        # cancel to first order instead of turning into a phase (frequency) error
-        half = shots_per_step // 2
-        for p in (ph, ph + np.pi):
-            y = qpu.ramsey(qubit, f_drive, delays=[t], shots=half, phase=p, **kw)[0]
-            post.update(t, p, round(y * half), half)
-        shots += 2 * half
-        trace.append((shots, t, ph, post.mean, post.std))
-
-    f_new = f_drive + post.mean
+    post, shots, trace = run_adaptive(
+        qpu, cal, qubit, 0.0, prior_std, target_std, shots_per_step, max_shots, contrast_shots
+    )
+    f_new = cal.f_q + post.mean
     ok = post.std <= max(target_std, 0.2 * prior_std)
     res = NodeResult(
         "adaptive_ramsey",
         qubit,
         bool(ok),
-        fit={"delta_khz": post.mean * 1e6, "posterior_std_khz": post.std * 1e6, "contrast": 2 * b},
+        fit={"delta_khz": post.mean * 1e6, "posterior_std_khz": post.std * 1e6, "contrast": 2 * post.b},
         data={
             "shots": [r[0] for r in trace],
             "delay": [r[1] for r in trace],
