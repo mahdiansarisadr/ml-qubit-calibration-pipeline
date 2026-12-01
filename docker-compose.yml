@@ -1,0 +1,31 @@
+# Local stack: an MLflow tracking server plus the calibration runner.
+#   docker compose up -d mlflow          # UI at http://localhost:5000
+#   docker compose run --rm calibrate    # one calibration run, logged to MLflow
+services:
+  mlflow:
+    build:
+      context: .
+      dockerfile: docker/mlflow.Dockerfile
+    ports:
+      - "5000:5000"
+    volumes:
+      - mlflow-data:/mlflow
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  calibrate:
+    build: .
+    command: ["run", "--config", "configs/default.yaml", "--runs-dir", "runs", "--mlflow"]
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+    volumes:
+      - ./runs:/app/runs
+    depends_on:
+      mlflow:
+        condition: service_healthy
+
+volumes:
+  mlflow-data:
