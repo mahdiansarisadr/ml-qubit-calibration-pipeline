@@ -25,7 +25,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8,<10", "ruff>=0.6"]
 tracking = ["mlflow>=2.14,<4"]
-qualibrate = ["qualibrate>=2.0,<3"]
+# QUAlibrate 2.0 pins numpy<1.26 on Python 3.11, which conflicts with our numpy>=1.26
+qualibrate = ["qualibrate>=2.0,<3; python_version >= '3.12'"]
 
 [project.scripts]
 qcal = "qcal.cli:main"
