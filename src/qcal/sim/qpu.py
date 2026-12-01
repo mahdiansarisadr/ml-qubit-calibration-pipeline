@@ -220,14 +220,19 @@ class VirtualQPU:
         delays: np.ndarray,
         shots: int = 1000,
         beta: float = 0.0,
+        phase: float = 0.0,
     ) -> np.ndarray:
-        """pi/2 - free evolution (delay) - pi/2. Returns the measured excited fraction per delay."""
+        """pi/2 - free evolution (delay) - pi/2. Returns the measured excited fraction per delay.
+
+        `phase` is the drive phase of the second pi/2 pulse (a virtual Z rotation). Measuring at two
+        phases gives both quadratures of the fringe, so the sign of the detuning is observable."""
         p = self.qubits[qubit]
         u = self.gate_superop(qubit, f_drive, amp_pi2, pulse_duration, beta)
+        u2 = u if phase == 0.0 else self.gate_superop(qubit, f_drive, amp_pi2, pulse_duration, beta, phase)
         v1 = u @ self._vec(self._g)
         pops = np.array(
             [
-                self._excited_from_vec(u @ (self._idle_superop(qubit, f_drive, float(t)) @ v1))
+                self._excited_from_vec(u2 @ (self._idle_superop(qubit, f_drive, float(t)) @ v1))
                 for t in np.asarray(delays, dtype=float)
             ]
         )

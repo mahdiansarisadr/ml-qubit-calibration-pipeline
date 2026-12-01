@@ -16,6 +16,7 @@ class QubitCalibration(BaseModel):
     pi_duration: float = 20.0  # ns
     t2_star: float | None = None  # ns
     drag_beta: float | None = None  # DRAG quadrature coefficient
+    ramsey_phase_offset: float | None = None  # rad, phase added by the pi/2 pulses (adaptive Ramsey)
     readout_fidelity: float | None = None
     readout_p01: float | None = None
     readout_p10: float | None = None

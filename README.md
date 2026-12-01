@@ -136,12 +136,74 @@ every minute, for scoring only. `python experiments/drift_day.py` draws one simu
 The drift parameters are plausible orders of magnitude for transmons, not fitted to a specific
 device.
 
+## Adaptive frequency re-calibration
+
+After a drift or a TLS switch, the frequency has to be found again. The standard `ramsey` node
+spends the same shots on every delay of a fixed sweep. `adaptive_ramsey` (in `qcal.ml.bayes_ramsey`)
+instead:
+
+1. Keeps a Bayesian posterior over the detuning. The prior width is how far the frequency may have
+   moved.
+2. Before each batch of 50 shots, picks the delay and the phase of the second π/2 pulse that
+   minimise the **expected posterior variance** after the batch. This is one-step Bayes-optimal
+   experiment design.
+3. Measures every batch at φ and φ + π (25 shots each). Errors in the fringe offset then cancel
+   instead of looking like a frequency shift.
+4. Stops at a target precision (e.g. 1 kHz) or at its shot budget. The posterior std it reports is
+   its own error bar.
+
+Two systematics had to be modelled to keep that error bar honest:
+
+- **Pulse phase.** The π/2 pulses add a fixed ~0.07 rad phase (from the third transmon level). At
+  40 µs delays, that looks like a 0.5 kHz frequency error. `ramsey_phase_reference` measures it once
+  after a full calibration (80k shots, one time).
+- **Fringe offset.** At long delays, small errors in the offset bias the frequency. The φ / φ + π
+  pairing removes this to first order.
+
+**Benchmark** (`python experiments/adaptive_vs_grid.py`, ~25 min on 2 CPU cores):
+- Setup: 3 random devices × 2 qubits × 12 random frequency offsets (std 50 kHz). The score is the
+  RMSE of the new frequency against the hidden truth.
+- Baseline: the grid sweep at 32 settings (detuning × points × maximum delay). We show its best
+  setting **chosen in hindsight on the same trials**, which favours the grid, and its median setting.
+- Data: raw results in `results/stage3b_adaptive_vs_grid.csv`; summary with 95% bootstrap CIs in
+  `results/stage3b_summary.csv`.
+
+| Shots per re-calibration | Adaptive, RMSE (kHz) | Grid, best setting | Grid, median setting |
+|---:|---:|---:|---:|
+| 500 | 1.18 [0.84, 1.52] | 2.33 [1.78, 2.88] | 8.6 |
+| 1,000 | 0.50 [0.41, 0.58] | 1.49 [1.19, 1.79] | 3.3 |
+| 2,000 | 0.58 [0.40, 0.77] | 0.95 [0.76, 1.13] | 2.7 |
+| 5,000 | 0.25 [0.21, 0.30] | 0.65 [0.48, 0.81] | 1.8 |
+| 20,000 | 0.14 [0.11, 0.16] | 0.34 [0.29, 0.40] | 1.1 |
+
+![Adaptive vs grid Ramsey](docs/img/adaptive_vs_grid.png)
+
+What this shows:
+
+- **Accuracy.** At every budget, the adaptive estimator is about 1.6–3× more accurate than the best
+  grid setting. The 95% CIs separate at every budget except 2,000 shots, where they touch.
+- **Shots.** It reaches ≈1 kHz with 500–1,000 shots. The hindsight-best grid needs ≈2,000; the
+  median grid setting does not get there within 20,000.
+- **Early stopping.** With a 1 kHz target, it used 848 shots on average (≈0.17 s of device time at
+  200 µs per shot), and the RMSE was 0.99 kHz. That compares with 201,000 shots (≈40 s) for the
+  stage-1 Ramsey node.
+- **No tuning.** The grid's accuracy depends strongly on the setting (detuning, points, maximum
+  delay). The adaptive method needs only T2* and a prior width.
+
+Caveats:
+
+- **Error bars.** The reported uncertainty is slightly overconfident: 92% of errors fall within
+  2σ, where 95% would be ideal.
+- **Accuracy floor.** Around 0.1 kHz remains, from fixed model assumptions (T2*, pulse timing).
+- **Scope.** All of this is on the simulator, with a known T2* and a Gaussian prior that contains
+  the true offset.
+
 ## Roadmap
 
 1. **Stage 1 (done):** virtual QPU, spectroscopy → Rabi → Ramsey, graph runner, tests, CI.
 2. **Stage 2:** ✅ DRAG, readout discrimination, randomized benchmarking, fitted plots; ✅ Parquet run
    store, MLflow tracking, Docker; ✅ QUAlibrate node library and graph.
-3. **Stage 3, ML:** ✅ drifting device; adaptive/Bayesian experiment design vs grid sweeps (fewer shots);
+3. **Stage 3, ML:** ✅ drifting device; ✅ adaptive/Bayesian experiment design vs grid sweeps (fewer shots);
    drift forecasting to decide *when* to recalibrate vs a fixed schedule; anomaly detection on
    calibration history. Each one benchmarked against its baseline.
 4. **Stage 4:** monitoring dashboard and write-up.
