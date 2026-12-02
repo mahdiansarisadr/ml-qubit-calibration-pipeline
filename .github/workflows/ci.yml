@@ -19,7 +19,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - name: Install
-        run: pip install -e ".[dev,tracking,qualibrate]"
+        run: pip install -e ".[dev,tracking,qualibrate,qec]"
       - name: Lint
         run: |
           ruff check src tests qualibrate_nodes
