@@ -5,7 +5,7 @@ production calibration stack is built: a dependency graph of calibration experim
 calibration state, tests and CI. On top of it sit MLOps infrastructure and ML methods that make
 calibration cheaper and keep a drifting device calibrated.
 
-> Status: **stage 3 complete**.
+> Status: **stage 4 complete**.
 > - **Calibration.** Six calibration nodes with fitted plots and randomized benchmarking, running
 >   standalone or inside QUAlibrate.
 > - **Infrastructure.** Parquet run store, MLflow tracking, Docker, tests and CI.
@@ -13,11 +13,15 @@ calibration cheaper and keep a drifting device calibrated.
 >   - Adaptive Bayesian Ramsey: 1.6–3× more accurate per shot than the best-tuned grid sweep.
 >   - Forecast-driven recalibration tracker: about 6× less frequency error than hourly full
 >     Ramsey, at a quarter of the overhead. It flagged every TLS frequency jump.
-> - **QEC (stage 4, in progress).**
->   - Surface vs qLDPC codes with matching vs LDPC-family decoders: done.
->   - Calibration → logical errors: done. Poor calibration raises logical errors 2.4–5× on small
+> - **QEC and RL (stage 4).**
+>   - Surface vs qLDPC codes: BB [[144,12,12]] with BP+OSD has about 8× lower logical error than
+>     surface d = 11 at p = 1%, with 10× fewer qubits. Plain BP fails on surface codes, and matching
+>     does not apply to qLDPC codes.
+>   - Calibration → logical errors: poor calibration raises logical errors 2.4–5× on small
 >     codes, and a noise-aware decoder recovers up to 5×.
->   - RL scheduler: next.
+>   - RL recalibration scheduler: matches the forecast tracker; about 10% better at equal overhead
+>     on 6 qubit-days, which is suggestive only.
+> - **Next:** stage 5, monitoring dashboard and write-up.
 
 ## Why
 
@@ -438,6 +442,94 @@ Caveats:
 - **Two-level-system qubits.** Half the pool comes from qubits with a TLS defect, which is
   pessimistic for a real chip.
 
+## Reinforcement learning for when to recalibrate
+
+`qcal.ml.rl_scheduler` trains PPO (Stable-Baselines3) to decide when to check a qubit's frequency.
+
+**How it trains.** One simulated day takes minutes, far too slow for RL, so the agent trains on a
+fast **surrogate**:
+
+- Ground truth is the *same* drift generator as the simulator (`DriftTape`).
+- Drift parameters are randomised per episode, so the agent has to infer its qubit's drift rate.
+- A check returns the true frequency ± 1 kHz, the precision the tracker's checks reached in
+  stage 3c.
+- Every 30 s the agent chooses "wait" or "check".
+- Reward = −(accumulated squared frequency error) − λ per check, where λ is the price of device
+  time.
+- The agent observes only its own measurements: time since its last check, a forecast variance,
+  the last innovation, a running drift-rate estimate and jump flags.
+
+Two training problems came up and were fixed:
+
+- **Collapse to constant checking.** A first version let the agent choose a wait length per
+  decision. Discounting per decision rather than per unit of time made short waits look cheap, and
+  PPO collapsed to checking every 30 s. Fixed 30 s steps solved this.
+- **Unstable training.** Returns peaked and then degraded. So every 250k steps the agent is scored
+  on separate validation days, and the best checkpoint is kept.
+
+**Experiment** (`python experiments/rl_scheduler.py`, ~1.5 h on 2 cores; `python experiments/rl_paired.py`):
+- Setup: 4 check prices λ × 2 training seeds × 2M steps.
+- Test: 200 held-out surrogate days. Baselines: 8 fixed intervals, plus the tracker's threshold
+  rule at 5 thresholds, with a learned or a true (oracle) drift rate.
+- Results: `results/stage4c_rl.csv` and `results/stage4c_paired.csv`.
+
+Paired difference on the same 200 days: best PPO seed minus the best baseline, which was chosen in
+hindsight. Higher return is better.
+
+| λ (price per check) | Best baseline | PPO − baseline (return) | Days PPO better |
+|---:|---|---:|---:|
+| 0.3 | fixed, every 60 s | **+32.5 ± 8.0** | 71% |
+| 1 | fixed, every 120 s | −2 ± 31 | 62% |
+| 3 | fixed, every 240 s | +25 ± 46 | 61% |
+| 10 | fixed, every 480 s | **−458 ± 109** | 50% |
+
+![RL vs baselines on the surrogate](docs/img/rl_scheduler.png)
+
+**On the full simulator.** `RLScheduledTracker` runs the stage-3c tracker's real checks but lets the
+agent decide when. It ran on the same 3 devices × 24 h, with the same hidden drift, as the stage-3c
+policies (`results/stage3c_policies_rl.csv`).
+
+| Policy (mean over 6 qubits) | RMS error (kHz) | Overhead (% device time) | TLS switches caught |
+|---|---:|---:|---:|
+| Tracker, 5 kHz | 6.7 | 0.022 | 30 / 30 |
+| PPO, λ = 1 | 4.7 | 0.048 | 31 / 31 (+1 false alarm) |
+| Tracker, 3 kHz | 4.1 | 0.086 | 31 / 31 (+1) |
+| PPO, λ = 0.3 | 3.3 | 0.126 | 31 / 31 (+5) |
+| Adaptive Ramsey every 2 min | 3.9 | 0.140 | (no detection) |
+| Tracker, 2 kHz | 2.8 | 0.27 | 31 / 31 |
+
+![Policies including RL on the full simulator](docs/img/recalibration_policies_rl.png)
+
+What this shows:
+
+- **On the surrogate, PPO roughly matches the best fixed interval, not much more.** It wins clearly
+  only when checks are cheap (λ = 0.3, +4σ). It ties at λ = 1 and 3, and it is clearly worse when
+  checks are expensive (λ = 10). There, a good policy checks rarely, so each episode gives few
+  decisions to learn from.
+  - The two training seeds can differ a lot: at λ = 3, returns of −2,153 vs −3,335.
+- **The tracker's threshold rule loses to the best fixed interval on the surrogate at every λ.**
+  The surrogate charges a fixed price per check. It leaves out the tracker's real advantage, which is
+  cheaper checks thanks to a narrow forecast prior, and the rule itself ignores the risk of a TLS
+  jump.
+- **Trained only on the surrogate, PPO transfers to the full simulator.** Its two operating points
+  lie on or slightly below the tracker's error-vs-overhead curve:
+  - 3.3 kHz at 0.126%, where interpolating between the tracker's 2 and 3 kHz settings gives about
+    3.6 kHz;
+  - 4.7 kHz at 0.048%, where the interpolated tracker gives about 5.2 kHz.
+  - That is about 10% better, on 6 qubit-days with no confidence interval: suggestive, not
+    established.
+- **Jump detection still works.** It is the tracker's own check, and it caught all 31 switches.
+- **Verdict.** A simple, interpretable forecast rule gets nearly all of the benefit. RL is a match
+  for it, not a replacement, and only after fixing the problem formulation and the training
+  instability.
+
+Caveats:
+
+- **Optimistic seed choice.** The better PPO seed was chosen on the test days. The other seed is
+  in `results/stage4c_rl.csv`.
+- **Surrogate.** It assumes a fixed price and fixed precision per check.
+- **Training budget.** 2 seeds and 2M steps per λ.
+
 ## Roadmap
 
 1. **Stage 1 (done):** virtual QPU, spectroscopy → Rabi → Ramsey, graph runner, tests, CI.
@@ -445,8 +537,8 @@ Caveats:
    store, MLflow tracking, Docker; ✅ QUAlibrate node library and graph.
 3. **Stage 3, ML:** ✅ drifting device; ✅ adaptive/Bayesian experiment design vs grid sweeps (fewer shots);
    ✅ drift forecasting to decide *when* to recalibrate vs a fixed schedule; ✅ anomaly (jump) detection. Each one benchmarked against its baseline.
-4. **Stage 4, QEC + RL:** ✅ surface vs qLDPC codes with matching vs LDPC-family decoders; calibration
-   quality → logical error rate; RL recalibration scheduler.
+4. **Stage 4, QEC + RL:** ✅ surface vs qLDPC codes with matching vs LDPC-family decoders; ✅ calibration
+   quality → logical error rate; ✅ RL recalibration scheduler.
 5. **Stage 5:** monitoring dashboard and write-up.
 
 ## Limitations
