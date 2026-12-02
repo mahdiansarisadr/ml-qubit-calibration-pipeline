@@ -13,8 +13,11 @@ calibration cheaper and keep a drifting device calibrated.
 >   - Adaptive Bayesian Ramsey: 1.6–3× more accurate per shot than the best-tuned grid sweep.
 >   - Forecast-driven recalibration tracker: about 6× less frequency error than hourly full
 >     Ramsey, at a quarter of the overhead. It flagged every TLS frequency jump.
-> - **QEC (stage 4, in progress).** Surface vs qLDPC codes with matching vs LDPC-family decoders
->   (done); calibration → logical errors and an RL scheduler (next).
+> - **QEC (stage 4, in progress).**
+>   - Surface vs qLDPC codes with matching vs LDPC-family decoders: done.
+>   - Calibration → logical errors: done. Poor calibration raises logical errors 2.4–5× on small
+>     codes, and a noise-aware decoder recovers up to 5×.
+>   - RL scheduler: next.
 
 ## Why
 
@@ -370,6 +373,70 @@ References (all checked against the source):
   minimum-weight matching", Quantum 9, 1600 (2025), arXiv:2303.15933.
 - Wang, Harrington and Preskill, "Confinement-Higgs transition in a disordered gauge theory and the
   accuracy threshold for quantum memory", Annals of Physics 303, 31 (2003), arXiv:quant-ph/0207088.
+
+## From calibration quality to logical error rate
+
+This connects the stage-3 calibration policies to the stage-4a codes.
+
+**Noise model.**
+- A frequency left miscalibrated by δ rotates the qubit's frame by 2πδT in each syndrome round of
+  length T. With Pauli twirling, that becomes a Z error with probability sin²(πδT).
+- So each data qubit's dephasing per round is p_i = 0.3% + sin²(πδ_i · 1 µs). Measurement error
+  is 0.3%.
+- The δ_i come from the **per-minute frequency errors each policy actually left** during the
+  24 h stage-3c runs (3 devices × 2 qubits). `results/stage3c_error_traces.parquet` holds them; the
+  rerun reproduces the stage-3c RMS values to 1e-15 kHz.
+- A device snapshot gives every data qubit a δ drawn from those errors.
+
+**Experiment** (`python experiments/calibration_to_qec.py`, ~45 min on 2 CPU cores):
+- Per policy and code: 50 snapshots × 4,000 shots = 200k shots of an X-basis memory, d rounds.
+- On surface d = 5 and BB [[72,12,6]], the same shots are decoded three times: with the true
+  per-qubit noise, with only the average noise level, and assuming no miscalibration ("naive").
+- Results: `results/stage4b_calibration_qec.csv`, with 95% Wilson intervals.
+
+Logical failures in 200k shots (decoder given the true noise):
+
+| Calibration policy (mean dephasing per round) | surface d = 5 | surface d = 7 | BB [[72,12,6]] | BB [[144,12,12]] |
+|---|---:|---:|---:|---:|
+| Perfect calibration (0.30%) | 47 | 4 | 38 | 2 |
+| Full Ramsey every 60 min (0.71%) | 118 | 20 | 91 | 1 |
+| Tuned grid every 5 min (0.36%) | 37 | 3 | 36 | 2 |
+| Adaptive every 10 min (0.38%) | 53 | 4 | 58 | 0 |
+| Tracker, 5 kHz (0.36%) | 37 | 4 | 36 | 0 |
+| Tracker, 3 kHz (0.32%) | 25 | 3 | 30 | 0 |
+
+![Calibration policy to logical error](docs/img/calibration_to_qec.png)
+
+What this shows:
+
+- **Poor calibration costs logical fidelity on small and medium codes.** Hourly full Ramsey
+  leaves heavy-tailed frequency errors (TLS jumps included). That raises logical failures 2.4×
+  on BB [[72,12,6]] (91 vs 38), 2.5× on surface d = 5 (118 vs 47) and about 5× on surface d = 7
+  (20 vs 4).
+- **The good policies cannot be told apart from perfect calibration here.** That covers the
+  tracker and the frequent grid and adaptive checks. With about 30–50 failures per cell, the
+  intervals are about ±30%.
+  - For example, the tracker's 25 against perfect's 47 on surface d = 5 is within what chance
+    allows: 4a predicts about 32 for perfect.
+- **The large BB code absorbs it.** [[144,12,12]] saw at most 2 failures under every policy: with
+  distance 12, a few badly miscalibrated qubits are not enough.
+- **The decoder's noise model matters as much as calibration when noise is uneven.** Under hourly
+  calibration:
+  - BB [[72,12,6]] with BP+OSD: 91 failures when the decoder is given each qubit's true noise,
+    against 495 (average level) and 466 (naive), i.e. **5× fewer**.
+  - Surface d = 5 with matching: 118 against 201 and 219, about 1.8× fewer.
+  - Under the tracker, the noise is nearly uniform and the gap mostly disappears.
+  - In practice, a calibration stack can supply these per-qubit estimates. The true-noise decoder
+    here is an oracle, so it is an upper bound on that benefit.
+
+Caveats:
+
+- **Noise approximations.** Coherent phase errors are Pauli-twirled, T = 1 µs is assumed, and the
+  noise is phenomenological.
+- **Independent qubits.** δ_i are drawn independently per qubit from a pool of 6 simulated qubits'
+  traces.
+- **Two-level-system qubits.** Half the pool comes from qubits with a TLS defect, which is
+  pessimistic for a real chip.
 
 ## Roadmap
 

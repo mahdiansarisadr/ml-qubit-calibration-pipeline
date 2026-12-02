@@ -115,7 +115,7 @@ def simulate(qpu0: DriftingQPU, state0: CalibrationState, policy: str, horizon: 
     return qpu, beliefs, cal_time, n_checks, events
 
 
-def score(qpu, beliefs, cal_time, n_checks, t_start, horizon, policy, seed):
+def score(qpu, beliefs, cal_time, n_checks, t_start, horizon, policy, seed, traces=None):
     hist = pd.DataFrame(qpu.history)
     rows = []
     for q, b in beliefs.items():
@@ -124,6 +124,10 @@ def score(qpu, beliefs, cal_time, n_checks, t_start, horizon, policy, seed):
         bf = np.array([x[1] for x in b])
         idx = np.searchsorted(bt, h.time_s.to_numpy(), side="right") - 1
         err = (bf[idx] - h.f_q.to_numpy()) * 1e6  # kHz
+        if traces is not None:
+            traces.append(
+                pd.DataFrame(dict(seed=seed, qubit=q, policy=policy, time_s=h.time_s - t_start, err_khz=err))
+            )
         rows.append(
             dict(
                 seed=seed,
@@ -155,23 +159,23 @@ POLICIES = [
 
 
 def run_device(args):
-    seed, hours = args
+    seed, hours, policies = args
     qpu = DriftingQPU.random(2, seed=seed)
     state = CalibrationState()
     edges = [("qubit_spectroscopy", "rabi"), ("rabi", "ramsey"), ("ramsey", "ramsey_phase_reference")]
     CalibrationGraph(edges).run(qpu, state, list(qpu.qubits))
     t_start, horizon = qpu.clock, hours * 3600
-    rows, events, timelines = [], [], {}
-    for policy in POLICIES:
+    rows, events, timelines, traces = [], [], {}, []
+    for policy in policies:
         t = time.time()
         q_end, beliefs, cal_time, n_checks, ev = simulate(qpu, state, policy, horizon)
-        rows += score(q_end, beliefs, cal_time, n_checks, t_start, horizon, policy, seed)
+        rows += score(q_end, beliefs, cal_time, n_checks, t_start, horizon, policy, seed, traces)
         for e in ev:
             events.append(dict(e, seed=seed))
         timelines[policy] = beliefs
         print(f"seed {seed} {policy}: {time.time() - t:.0f} s", flush=True)
     truth = pd.DataFrame(q_end.history)
-    return rows, events, (seed, truth, timelines, t_start)
+    return rows, events, (seed, truth, timelines, t_start), pd.concat(traces)
 
 
 def jump_scores(events: pd.DataFrame) -> pd.DataFrame:
@@ -248,10 +252,21 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--seeds", type=int, nargs="+", default=[7, 11, 23])
     ap.add_argument("--hours", type=float, default=HOURS)
+    ap.add_argument("--policies", nargs="+", default=POLICIES)
+    ap.add_argument(
+        "--traces-only",
+        action="store_true",
+        help="only save per-minute error traces (results/stage3c_error_traces.parquet), e.g. for stage 4b",
+    )
     args = ap.parse_args()
     t0 = time.time()
     with Pool(2) as pool:
-        out = pool.map(run_device, [(s, args.hours) for s in args.seeds])
+        out = pool.map(run_device, [(s, args.hours, args.policies) for s in args.seeds])
+    (ROOT / "results").mkdir(exist_ok=True)
+    pd.concat([o[3] for o in out]).to_parquet(ROOT / "results" / "stage3c_error_traces.parquet", index=False)
+    if args.traces_only:
+        print(f"saved traces in {time.time() - t0:.0f} s")
+        return
     df = pd.DataFrame([r for o in out for r in o[0]])
     ev = pd.DataFrame([e for o in out for e in o[1]])
     (ROOT / "results").mkdir(exist_ok=True)
