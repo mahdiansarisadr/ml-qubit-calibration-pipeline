@@ -13,7 +13,8 @@ calibration cheaper and keep a drifting device calibrated.
 >   - Adaptive Bayesian Ramsey: 1.6–3× more accurate per shot than the best-tuned grid sweep.
 >   - Forecast-driven recalibration tracker: about 6× less frequency error than hourly full
 >     Ramsey, at a quarter of the overhead. It flagged every TLS frequency jump.
-> - **Next:** stage 4, monitoring dashboard and write-up.
+> - **QEC (stage 4, in progress).** Surface vs qLDPC codes with matching vs LDPC-family decoders
+>   (done); calibration → logical errors and an RL scheduler (next).
 
 ## Why
 
@@ -281,6 +282,95 @@ Caveats:
   about an order of magnitude of the truth.
 - **Scope.** Only the frequency is tracked; drive-strength (π-amplitude) drift is not.
 
+## Quantum error correction: surface vs qLDPC codes, matching vs LDPC decoders
+
+`qcal.qec` adds a quantum error correction layer:
+
+- **Codes.** Rotated surface codes, and IBM's bivariate bicycle (BB) quantum LDPC codes built from
+  Table 3 of Bravyi et al. (2024). Logical operators are computed over GF(2), and every BB code
+  reproduces the paper's [[n, k]].
+- **Memory experiments.** The circuit builder turns any CSS code into a Stim memory experiment.
+- **Decoders behind one interface:**
+  - minimum-weight perfect matching (PyMatching 2);
+  - union-find;
+  - the decoder family from classical LDPC codes in wireless (5G): belief propagation (BP),
+    BP + ordered-statistics decoding (BP+OSD), BP + localised statistics decoding (BP+LSD), and
+    BP + union-find (belief-find), all from the `ldpc` package.
+
+**Benchmark** (`python experiments/qec_benchmark.py`, ~2.5 h on 2 CPU cores):
+- Codes: surface d = 3–11 and BB [[72,12,6]], [[90,8,10]], [[144,12,12]].
+- Decoders: all 6, wherever applicable.
+- Error rates: 9 values of p.
+- Each run is a memory experiment of d rounds, with **phenomenological noise**: data errors and
+  measurement errors, both at rate p, applied identically to every code.
+- Sampling stops at 100 failures, 200k shots or 25 s of decoding per point.
+- Results: `results/stage4a_qec.csv` (405 points), with 95% Wilson intervals.
+
+Logical error rate per round per logical qubit. Matching is used for surface codes and BP+OSD for BB
+codes; "<" marks an upper bound when no failure was seen:
+
+| Code | Physical qubits per logical | p = 0.5% | p = 1% | p = 2% |
+|---|---:|---:|---:|---:|
+| surface d = 5 | 49 | 1.6e-4 | 1.1e-3 | 8.2e-3 |
+| surface d = 7 | 97 | 2.2e-5 | 2.9e-4 | 4.1e-3 |
+| surface d = 9 | 161 | 1.6e-6 | 8.4e-5 | 2.0e-3 |
+| surface d = 11 | 241 | 4.4e-7 (1 failure) | 2.1e-5 | 1.3e-3 |
+| BB [[72,12,6]] | 12 | 1.4e-5 | 1.1e-4 | 1.0e-3 |
+| BB [[90,8,10]] | 22.5 | 4.4e-7 (2 failures) | 4.6e-6 | 1.9e-4 |
+| BB [[144,12,12]] | 24 | < 1e-6 | 2.6e-6 | 2.4e-5 |
+
+![Surface vs BB codes](docs/img/qec_codes.png)
+
+![Decoders compared](docs/img/qec_decoders.png)
+
+What this shows:
+
+- **qLDPC codes need far fewer qubits.**
+  - At p = 1%, [[144,12,12]] has about 8× lower logical error than surface d = 11, with 10× fewer
+    physical qubits per logical qubit (24 vs 241).
+  - At p = 2% the gap is about 50×.
+  - This agrees in direction with Bravyi et al. (2024), whose numbers are for full circuit-level
+    noise and are not directly comparable.
+- **Sanity check.** Matching on surface codes gives curves that converge near p ≈ 3%. That
+  matches the known threshold for this noise model, 2.93% (Wang, Harrington and Preskill, 2003).
+- **Decoders on surface codes.** BP+OSD, BP+LSD and belief-find reach about the same accuracy as
+  matching, but are 100–1,000× slower here: 5 ms vs 4 µs per shot at d = 11. Part of that gap is
+  per-shot Python overhead in our wrapper.
+- **Plain BP fails on surface codes.** Its failure rate *rises* with distance, e.g. 1.4% at d = 5 vs
+  8.0% at d = 11 at p = 1%. That is the classic degeneracy problem, and the reason for OSD-style
+  post-processing.
+- **BB codes need the LDPC decoders.**
+  - Matching cannot be used: each error flips three checks of a type, so there is no matching graph.
+  - Union-find without soft information is 10–1,000× worse, and worst on the larger codes (14× on
+    [[72,12,6]], 840× on [[144,12,12]] at p = 1%).
+  - On [[144,12,12]] at p = 1%, BP+OSD (3.7e-4 failures per run) and belief-find (3.1e-4) beat
+    plain BP (3.5e-3) by about 10×, and BP+LSD (1.4e-3) by about 4×. We ran LSD only at order 0;
+    higher orders may close that gap.
+
+Caveats:
+
+- **Noise model.** Phenomenological noise is more optimistic than circuit-level noise, and it
+  ignores each code's real syndrome-extraction circuit. The depth-7 BB circuit of Bravyi et al. is
+  not modelled.
+- **Unequal sample sizes.** Shots differ between points: slow decoders got fewer within the time
+  cap. Points with no observed failures are upper bounds, not zeros.
+- **Per-logical normalisation.** It assumes failures are spread evenly over rounds and logical
+  qubits.
+
+References (all checked against the source):
+
+- Bravyi, Cross, Gambetta, Maslov, Rall and Yoder, "High-threshold and low-overhead fault-tolerant
+  quantum memory", Nature 627, 778 (2024), arXiv:2308.07915.
+- Roffe, White, Burton and Campbell, "Decoding across the quantum low-density parity-check code
+  landscape", Phys. Rev. Research 2, 043423 (2020), arXiv:2005.07016.
+- Hillmann, Berent, Quintavalle, Eisert, Wille and Roffe, "Localized statistics decoding for
+  quantum low-density parity-check codes", Nature Communications 16, 8214 (2025),
+  arXiv:2406.18655.
+- Higgott and Gidney, "Sparse Blossom: correcting a million errors per core second with
+  minimum-weight matching", Quantum 9, 1600 (2025), arXiv:2303.15933.
+- Wang, Harrington and Preskill, "Confinement-Higgs transition in a disordered gauge theory and the
+  accuracy threshold for quantum memory", Annals of Physics 303, 31 (2003), arXiv:quant-ph/0207088.
+
 ## Roadmap
 
 1. **Stage 1 (done):** virtual QPU, spectroscopy → Rabi → Ramsey, graph runner, tests, CI.
@@ -288,7 +378,9 @@ Caveats:
    store, MLflow tracking, Docker; ✅ QUAlibrate node library and graph.
 3. **Stage 3, ML:** ✅ drifting device; ✅ adaptive/Bayesian experiment design vs grid sweeps (fewer shots);
    ✅ drift forecasting to decide *when* to recalibrate vs a fixed schedule; ✅ anomaly (jump) detection. Each one benchmarked against its baseline.
-4. **Stage 4:** monitoring dashboard and write-up.
+4. **Stage 4, QEC + RL:** ✅ surface vs qLDPC codes with matching vs LDPC-family decoders; calibration
+   quality → logical error rate; RL recalibration scheduler.
+5. **Stage 5:** monitoring dashboard and write-up.
 
 ## Limitations
 
