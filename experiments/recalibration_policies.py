@@ -78,7 +78,26 @@ def simulate(qpu0: DriftingQPU, state0: CalibrationState, policy: str, horizon: 
     n_checks = dict.fromkeys(qubits, 0)
     events = []
 
-    if policy.startswith("tracker_"):
+    if policy.startswith("rl_"):
+        # rl_lam<lambda>_s<seed>: a PPO agent from stage 4c decides when the tracker checks
+        from stable_baselines3 import PPO
+        from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
+
+        from qcal.ml.rl_scheduler import RecalibrationEnv, RLScheduledTracker
+
+        path = ROOT / "results" / "stage4c_agents" / policy.replace("rl_", "ppo_")
+        model = PPO.load(path)
+        lam = float(policy.split("_")[1].removeprefix("lam"))
+        vn = VecNormalize.load(
+            str(path) + "_vecnormalize.pkl", DummyVecEnv([lambda: RecalibrationEnv(lam=lam)])
+        )
+        vn.training = False
+        trackers = {q: RLScheduledTracker(FrequencyTracker(q, TrackerConfig()), model, vn) for q in qubits}
+        for tr in trackers.values():
+            tr.start(qpu.clock, 1e-6)
+        next_t = {q: trackers[q].next_check() for q in qubits}
+        run = lambda q: trackers[q].check(qpu, state)  # noqa: E731
+    elif policy.startswith("tracker_"):
         sigma = float(policy.split("_")[1].removesuffix("kHz")) * 1e-6
         trackers = {q: FrequencyTracker(q, TrackerConfig(sigma_threshold=sigma)) for q in qubits}
         for tr in trackers.values():
@@ -104,7 +123,7 @@ def simulate(qpu0: DriftingQPU, state0: CalibrationState, policy: str, horizon: 
         cal_time[q] += qpu.clock - t0
         n_checks[q] += 1
         beliefs[q].append((qpu.clock, state.qubit(q).f_q))
-        if policy.startswith("tracker_"):
+        if policy.startswith(("tracker_", "rl_")):
             out = dict(out, tls=qpu.tls_on(q), policy=policy)
             events.append(out)
             next_t[q] = trackers[q].next_check()
@@ -203,7 +222,13 @@ def plot_tradeoff(df: pd.DataFrame, out: Path) -> None:
         df.groupby("policy").agg(rms=("rms_err_khz", "mean"), overhead=("overhead_pct", "mean")).reset_index()
     )
     fig, ax = plt.subplots(figsize=(7, 4.5))
-    styles = {"full": ("s", "C0"), "grid5k": ("^", "C1"), "adaptive": ("o", "C2"), "tracker": ("*", "C3")}
+    styles = {
+        "full": ("s", "C0"),
+        "grid5k": ("^", "C1"),
+        "adaptive": ("o", "C2"),
+        "tracker": ("*", "C3"),
+        "rl": ("P", "C4"),
+    }
     for _, r in agg.iterrows():
         kind = r.policy.split("_")[0]
         m, c = styles[kind]
@@ -231,11 +256,9 @@ def plot_timeline(seed, truth, timelines, t_start, out: Path, qubit: str = "q1")
     f0 = h.f_q.iloc[0]
     fig, ax = plt.subplots(figsize=(9, 3.8))
     ax.plot(hours, (h.f_q - f0) * 1e6, color="0.2", lw=1, label="true frequency")
-    for policy, color in [
-        ("full_every_240min", "C0"),
-        ("adaptive_every_30min", "C2"),
-        ("tracker_3kHz", "C3"),
-    ]:
+    shown = [("full_every_240min", "C0"), ("adaptive_every_30min", "C2"), ("tracker_3kHz", "C3")]
+    shown += [(p, "C4") for p in timelines if p.startswith("rl_")][:1]
+    for policy, color in [(p, c) for p, c in shown if p in timelines]:
         b = timelines[policy][qubit]
         t = np.array([x[0] for x in b] + [t_start + HOURS * 3600])
         f = np.array([x[1] for x in b] + [b[-1][1]])
@@ -253,6 +276,7 @@ def main() -> None:
     ap.add_argument("--seeds", type=int, nargs="+", default=[7, 11, 23])
     ap.add_argument("--hours", type=float, default=HOURS)
     ap.add_argument("--policies", nargs="+", default=POLICIES)
+    ap.add_argument("--out-suffix", default="", help="suffix for result files (e.g. _rl)")
     ap.add_argument(
         "--traces-only",
         action="store_true",
@@ -263,20 +287,24 @@ def main() -> None:
     with Pool(2) as pool:
         out = pool.map(run_device, [(s, args.hours, args.policies) for s in args.seeds])
     (ROOT / "results").mkdir(exist_ok=True)
-    pd.concat([o[3] for o in out]).to_parquet(ROOT / "results" / "stage3c_error_traces.parquet", index=False)
+    pd.concat([o[3] for o in out]).to_parquet(
+        ROOT / "results" / f"stage3c_error_traces{args.out_suffix}.parquet", index=False
+    )
     if args.traces_only:
         print(f"saved traces in {time.time() - t0:.0f} s")
         return
     df = pd.DataFrame([r for o in out for r in o[0]])
     ev = pd.DataFrame([e for o in out for e in o[1]])
     (ROOT / "results").mkdir(exist_ok=True)
-    df.to_csv(ROOT / "results" / "stage3c_policies.csv", index=False)
-    ev.to_csv(ROOT / "results" / "stage3c_tracker_events.csv", index=False)
+    df.to_csv(ROOT / "results" / f"stage3c_policies{args.out_suffix}.csv", index=False)
+    ev.to_csv(ROOT / "results" / f"stage3c_tracker_events{args.out_suffix}.csv", index=False)
     js = jump_scores(ev)
-    js.to_csv(ROOT / "results" / "stage3c_jump_detection.csv", index=False)
-    plot_tradeoff(df, ROOT / "docs" / "img" / "recalibration_policies.png")
+    js.to_csv(ROOT / "results" / f"stage3c_jump_detection{args.out_suffix}.csv", index=False)
+    plot_tradeoff(df, ROOT / "docs" / "img" / f"recalibration_policies{args.out_suffix}.png")
     seed, truth, timelines, t_start = out[0][2]
-    plot_timeline(seed, truth, timelines, t_start, ROOT / "docs" / "img" / "tracker_timeline.png")
+    plot_timeline(
+        seed, truth, timelines, t_start, ROOT / "docs" / "img" / f"tracker_timeline{args.out_suffix}.png"
+    )
     pd.set_option("display.width", 200)
     summary = df.groupby(["policy"]).agg(
         rms_err_khz=("rms_err_khz", "mean"),
@@ -285,7 +313,7 @@ def main() -> None:
         overhead_pct=("overhead_pct", "mean"),
         checks_per_day=("checks", "mean"),
     )
-    summary.to_csv(ROOT / "results" / "stage3c_summary.csv")
+    summary.to_csv(ROOT / "results" / f"stage3c_summary{args.out_suffix}.csv")
     print(summary.sort_values("overhead_pct").to_string())
     print(js.groupby("policy")[["true_jumps", "flagged", "true_positives"]].sum().to_string())
     print(f"done in {time.time() - t0:.0f} s")

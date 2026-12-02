@@ -29,6 +29,8 @@ tracking = ["mlflow>=2.14,<4"]
 qualibrate = ["qualibrate>=2.0,<3; python_version >= '3.12'"]
 # quantum error correction layer (stage 4): circuits, matching and the LDPC decoder family
 qec = ["stim>=1.13", "pymatching>=2.2", "ldpc>=2.3"]
+# RL recalibration scheduler (stage 4c); heavy (PyTorch), so not installed in CI
+rl = ["gymnasium>=1.0", "stable-baselines3>=2.3", "torch>=2.2"]
 
 [project.scripts]
 qcal = "qcal.cli:main"

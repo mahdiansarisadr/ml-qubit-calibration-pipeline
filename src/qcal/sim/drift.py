@@ -68,6 +68,56 @@ def _ar1(e: np.ndarray, a: float, x0: float) -> np.ndarray:
     return lfilter([1.0], [1.0, -a], e, zi=[a * x0])[0]
 
 
+class DriftTape:
+    """The drift processes of one qubit on a 1-second grid, generated an hour at a time.
+
+    Usable without the simulator, e.g. as the ground truth of a fast surrogate environment for RL.
+    """
+
+    NAMES = ("x_ou", "x_rw", "tls", "y_t1", "z_amp")
+
+    def __init__(self, params: DriftParams, rng: np.random.Generator) -> None:
+        self.params, self.rng = params, rng
+        self.arrays = {k: np.zeros(1) for k in self.NAMES}
+
+    def __len__(self) -> int:
+        return len(self.arrays["x_ou"])
+
+    def extend(self, n_needed: int) -> None:
+        tape, d, rng = self.arrays, self.params, self.rng
+        while len(tape["x_ou"]) < n_needed:
+            n = TAPE_CHUNK
+            e = rng.normal(size=(5, n))
+            a_f = np.exp(-TAPE_DT / d.freq_ou_tau)
+            a_t = np.exp(-TAPE_DT / d.t1_tau)
+            flips = (
+                rng.random(n) < (1 - np.exp(-d.tls_rate * TAPE_DT))
+                if d.tls_shift != 0.0
+                else np.zeros(n, bool)
+            )
+            new = {
+                "x_ou": _ar1(d.freq_ou_std * np.sqrt(1 - a_f**2) * e[0], a_f, tape["x_ou"][-1]),
+                "x_rw": tape["x_rw"][-1] + np.cumsum(d.freq_rw * np.sqrt(TAPE_DT / HOUR) * e[1]),
+                "tls": (tape["tls"][-1] + np.cumsum(flips)) % 2,
+                "y_t1": _ar1(d.t1_log_std * np.sqrt(1 - a_t**2) * e[2], a_t, tape["y_t1"][-1]),
+                "z_amp": tape["z_amp"][-1] + np.cumsum(d.amp_rw * np.sqrt(TAPE_DT / HOUR) * e[3]),
+            }
+            for k, v in new.items():
+                tape[k] = np.concatenate([tape[k], v])
+
+    def at(self, t: float) -> dict[str, float]:
+        i = int(np.floor(t / TAPE_DT + 1e-9))
+        self.extend(i + 1)
+        return {k: float(v[i]) for k, v in self.arrays.items()}
+
+    def frequency_shift(self, t_end: float) -> np.ndarray:
+        """Frequency offset (GHz) at every second from 0 to t_end."""
+        n = int(np.floor(t_end / TAPE_DT)) + 1
+        self.extend(n)
+        a = self.arrays
+        return a["x_ou"][:n] + a["x_rw"][:n] + a["tls"][:n] * self.params.tls_shift
+
+
 @dataclass
 class DriftingQPU(VirtualQPU):
     """`VirtualQPU` whose hidden parameters drift with a wall clock that experiments advance."""
@@ -90,8 +140,7 @@ class DriftingQPU(VirtualQPU):
         self._drift_rng = {
             q: np.random.default_rng([self.seed, 10_007, i]) for i, q in enumerate(self.qubits)
         }
-        names = ("x_ou", "x_rw", "tls", "y_t1", "z_amp")
-        self._tape = {q: {k: np.zeros(1) for k in names} for q in self.qubits}
+        self._tapes = {q: DriftTape(self.drift[q], self._drift_rng[q]) for q in self.qubits}
         self.history: list[dict[str, float]] = []
         self._n_recorded = 0
         self._apply()
@@ -112,32 +161,12 @@ class DriftingQPU(VirtualQPU):
         return cls(qubits=base.qubits, seed=base.seed, drift=drift, **kwargs)
 
     # ------------------------------------------------------------------ the drift tape
-    def _extend_tape(self, q: str, n_needed: int) -> None:
-        tape, d, rng = self._tape[q], self.drift[q], self._drift_rng[q]
-        while len(tape["x_ou"]) < n_needed:
-            n = TAPE_CHUNK
-            e = rng.normal(size=(5, n))
-            a_f = np.exp(-TAPE_DT / d.freq_ou_tau)
-            a_t = np.exp(-TAPE_DT / d.t1_tau)
-            flips = (
-                rng.random(n) < (1 - np.exp(-d.tls_rate * TAPE_DT))
-                if d.tls_shift != 0.0
-                else np.zeros(n, bool)
-            )
-            new = {
-                "x_ou": _ar1(d.freq_ou_std * np.sqrt(1 - a_f**2) * e[0], a_f, tape["x_ou"][-1]),
-                "x_rw": tape["x_rw"][-1] + np.cumsum(d.freq_rw * np.sqrt(TAPE_DT / HOUR) * e[1]),
-                "tls": (tape["tls"][-1] + np.cumsum(flips)) % 2,
-                "y_t1": _ar1(d.t1_log_std * np.sqrt(1 - a_t**2) * e[2], a_t, tape["y_t1"][-1]),
-                "z_amp": tape["z_amp"][-1] + np.cumsum(d.amp_rw * np.sqrt(TAPE_DT / HOUR) * e[3]),
-            }
-            for k, v in new.items():
-                tape[k] = np.concatenate([tape[k], v])
+    @property
+    def _tape(self) -> dict[str, dict[str, np.ndarray]]:
+        return {q: t.arrays for q, t in self._tapes.items()}
 
     def _at(self, q: str, t: float) -> dict[str, float]:
-        i = int(np.floor(t / TAPE_DT + 1e-9))
-        self._extend_tape(q, i + 1)
-        return {k: float(v[i]) for k, v in self._tape[q].items()}
+        return self._tapes[q].at(t)
 
     # ------------------------------------------------------------------ clock and drift
     def truth(self, qubit: str) -> TransmonParams:

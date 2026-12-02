@@ -1,0 +1,13 @@
+seed,qubit,policy,true_jumps,flagged,true_positives
+7,q0,rl_lam0.3_s0,0,0,0
+7,q0,rl_lam1_s0,0,0,0
+7,q1,rl_lam0.3_s0,8,12,8
+7,q1,rl_lam1_s0,8,8,8
+11,q0,rl_lam0.3_s0,0,0,0
+11,q0,rl_lam1_s0,0,0,0
+11,q1,rl_lam0.3_s0,11,11,11
+11,q1,rl_lam1_s0,11,12,11
+23,q0,rl_lam0.3_s0,0,1,0
+23,q0,rl_lam1_s0,0,0,0
+23,q1,rl_lam0.3_s0,12,12,12
+23,q1,rl_lam1_s0,12,12,12
